@@ -27,6 +27,30 @@ function Refresh-SessionPath {
     $env:Path = "$env:Path;$machinePath;$userPath"
 }
 
+function Get-SandboxEntry([string]$Name) {
+    $raw = (sbx ls --json 2>$null) -join ""
+    if (-not $raw -or -not $raw.Trim().StartsWith("[")) { return $null }
+    try {
+        $items = $raw | ConvertFrom-Json
+        foreach ($item in $items) {
+            if ($item.name -eq $Name) { return $item }
+        }
+    } catch {
+        return $null
+    }
+    return $null
+}
+
+function ConvertTo-SandboxPath([string]$HostPath) {
+    if ($HostPath -match '^([A-Za-z]):[\\/](.*)$') {
+        $drive = $matches[1].ToLowerInvariant()
+        $rest = ($matches[2] -replace '\\', '/').TrimEnd('/')
+        if ($rest) { return "/$drive/$rest" }
+        return "/$drive"
+    }
+    return $HostPath
+}
+
 if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {
     Write-Host "Installing uv (astral-sh.uv) via winget..."
     winget install --id astral-sh.uv -e --accept-package-agreements --accept-source-agreements
@@ -50,12 +74,28 @@ if (($sources -notcontains "*") -and ($sources -notcontains $kitPrefix)) {
 
 # Create sandbox from ghcr.io/zubtsov/my-pi:latest if not present.
 $targetWs = if ($Workspace) { (Resolve-Path $Workspace).Path } else { (Get-Location).Path }
-$existing = (sbx ls 2>$null) -join "`n"
-if ($existing -notmatch [regex]::Escape($Sandbox)) {
+$sandboxEntry = Get-SandboxEntry -Name $Sandbox
+if (-not $sandboxEntry) {
     Write-Host "Creating sandbox '$Sandbox' from ghcr.io/zubtsov/my-pi:latest ($targetWs)..."
     sbx create --no-progress --name $Sandbox --kit-arg "host_browser_port=$BrowserPort" ghcr.io/zubtsov/my-pi:latest $targetWs
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     sbx policy allow network --sandbox $Sandbox --protocol tcp,udp "**" | Out-Null
+    $sandboxEntry = Get-SandboxEntry -Name $Sandbox
+} elseif ($sandboxEntry.workspaces -and $sandboxEntry.workspaces.Count -gt 0) {
+    $mountedWs = [string]$sandboxEntry.workspaces[0]
+    if (-not [string]::Equals($mountedWs.TrimEnd('\', '/'), $targetWs.TrimEnd('\', '/'), [System.StringComparison]::OrdinalIgnoreCase)) {
+        Write-Host "Note: existing sandbox '$Sandbox' is mounted to '$mountedWs' (not '$targetWs')."
+    }
+}
+
+$sandboxCwd = if ($sandboxEntry -and $sandboxEntry.effective_working_dir) {
+    [string]$sandboxEntry.effective_working_dir
+} else {
+    ConvertTo-SandboxPath -HostPath $targetWs
+}
+$uiUrl = "http://127.0.0.1:$UiPort"
+if ($sandboxCwd) {
+    $uiUrl = "$uiUrl/?cwd=$([uri]::EscapeDataString($sandboxCwd))"
 }
 
 # Ensure default Piper voices exist.
@@ -78,9 +118,9 @@ try {
     ) -NoNewWindow -PassThru
 
     if (-not $NoOpen) {
-        Start-Process "http://127.0.0.1:$UiPort"
+        Start-Process $uiUrl
     }
-    Write-Host "Starting pi-web-voice gateway for sandbox '$Sandbox' on http://127.0.0.1:$UiPort (Ctrl+C to stop)..."
+    Write-Host "Starting pi-web-voice gateway for sandbox '$Sandbox' on $uiUrl (Ctrl+C to stop)..."
     uvx --python 3.14 --from "git+https://github.com/zubtsov/pi-web-voice.git" pi-web-voice `
         --sandbox $Sandbox `
         --sandbox-port $PiWebPort `
