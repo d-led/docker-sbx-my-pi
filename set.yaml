@@ -2,7 +2,15 @@
 schemaVersion: "3"
 kind: set
 displayName: my-pi
-description: Minimal personal Docker Sandbox kit set for the Pi coding agent, based on docker.io/sbx/pi. Extensions and MCP components are added as mixins as they are split into separate repositories.
-version: "0.1.0"
+description: Personal Docker Sandbox kit set for the Pi coding agent, composing docker.io/sbx/pi with pre-installed @agegr/pi-web and host-browser MCP integration.
+version: "0.2.0"
+args:
+  host_browser_port:
+    default: "8765"
+    description: Host TCP port where host-browser-mcp serves /mcp.
 kits:
   - ref: docker.io/sbx/pi:latest
+  - ref: ghcr.io/zubtsov/sbx-pi-web:latest
+  - ref: ghcr.io/zubtsov/sbx-host-browser:latest
+    args:
+      port: "${{ kit.args.host_browser_port }}"

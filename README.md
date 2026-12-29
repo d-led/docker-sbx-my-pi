@@ -1,58 +1,55 @@
 # docker-sbx-my-pi
 
-Minimal personal [Docker Sandbox Kit v3](https://docs.docker.com/ai/sandboxes/) (`kind: set`) for running the **Pi coding agent** inside an isolated Docker Sandbox.
+Personal Docker Sandbox Kit (v3 `kind: set`) for the **Pi coding agent**, published as `ghcr.io/zubtsov/my-pi`.
 
-- **OCI image:** `ghcr.io/zubtsov/my-pi`
-- **Base workload:** [`docker.io/sbx/pi`](https://hub.docker.com/r/sbx/pi) (Docker Hardened Images / Debian 13 `trixie`)
-- **License:** [MIT](LICENSE)
+## Included components
 
-At this stage this repository defines only the base `my-pi` kit set. Custom extensions, MCP servers, and tool components will be layered in as `kind: mixin` references in [`set.yaml`](set.yaml) as they are split into separate repositories.
+| Ref | Role | Source repo |
+|---|---|---|
+| `docker.io/sbx/pi:latest` | Official Pi workload (Debian 13 / trixie, Node 24, `pi`, `git`, `curl`, `jq`, `rg`, `fd`, `docker` CLI, clipboard bridge) | Docker Hub `sbx/pi` |
+| `ghcr.io/zubtsov/sbx-pi-web:latest` | Pre-installs `@agegr/pi-web` (`/usr/local/bin/pi-web`) so Pi Web launches immediately on boot | [`zubtsov/docker-sbx-pi-web`](https://github.com/zubtsov/docker-sbx-pi-web) |
+| `ghcr.io/zubtsov/sbx-host-browser:latest` | Registers `host-browser` MCP (`http://host.docker.internal:<port>/mcp`), network policy, and CAPTCHA/cookie browsing rules | [`zubtsov/host-browser-mcp`](https://github.com/zubtsov/host-browser-mcp) |
 
-## What `docker.io/sbx/pi` provides
+### Companion host services
 
-- Docker Hardened Images / Debian 13 (`trixie`) running as non-root `agent` (`uid=1000`, `sudo`, `docker`)
-- Preinstalled: `pi` (`@earendil-works/pi-coding-agent`), `node`, `npm`, `git`, `curl`, `jq`, `rg`, `fd`, `docker` CLI (Docker-in-Sandbox), `/opt/pi-sessions`, clipboard bridge, `xdg-open`
-- Not included by default: `python3`, `uv` (add via a mixin when needed)
+To get full voice + visible Chrome parity on the host alongside this sandbox kit:
+
+- **Host Browser MCP:** [`zubtsov/host-browser-mcp`](https://github.com/zubtsov/host-browser-mcp) (`host-browser-mcp` on `127.0.0.1:8765`)
+- **Local EN/DE/RU Speech Server:** [`zubtsov/local-speech-server`](https://github.com/zubtsov/local-speech-server) (`local-speech-server` on `127.0.0.1:7900`)
+- **Pi Web Voice Gateway & Extension:** [`zubtsov/pi-web-voice`](https://github.com/zubtsov/pi-web-voice) (`pi-web-voice` on `127.0.0.1:7860`)
 
 ## Usage
 
-Run directly from the published kit set:
+Allow kits from `ghcr.io/zubtsov/` once in `sbx`:
 
 ```bash
-sbx run ghcr.io/zubtsov/my-pi:latest /path/to/your/workspace
+sbx settings set kit.allowedSources '["docker.io/","dhi.io/","ghcr.io/zubtsov/"]'
 ```
 
-Or create a named sandbox:
+Run or create a sandbox from the published kit set:
 
 ```bash
-sbx create --name pi-my-project ghcr.io/zubtsov/my-pi:latest /path/to/your/workspace
-sbx exec -it pi-my-project bash
+sbx run ghcr.io/zubtsov/my-pi:latest .
+sbx create --name my-pi ghcr.io/zubtsov/my-pi:latest /path/to/workspace
 ```
 
-> If you prefer Docker Hub, you can build and push the same `set.yaml` to `docker.io/zubtsov/my-pi`.
+Override the host browser MCP port when running multiple isolated instances:
 
-## Local validation & build
+```bash
+sbx create --name my-pi-2 --kit-arg host_browser_port=8766 ghcr.io/zubtsov/my-pi:latest /path/to/workspace
+```
 
-Validate the kit descriptor locally:
+Or validate/build locally from a checkout:
 
 ```bash
 sbx kit validate .
+docker buildx build . -f ./set.yaml -t ghcr.io/zubtsov/my-pi:latest --push
 ```
 
-Build and push using Docker Buildx (requires Docker Desktop / daemon running):
+## Adding more mixins
 
-```bash
-docker buildx build . -f ./set.yaml -t ghcr.io/zubtsov/my-pi:0.1.0 --push
-```
+Append additional v3 `kind: mixin` OCI references under `kits:` in [`set.yaml`](set.yaml) and bump `version`. Pushes to `main` and `v*` tags automatically publish updated artifacts to `ghcr.io/zubtsov/my-pi` via [`.github/workflows/publish.yml`](.github/workflows/publish.yml).
 
-> On GitHub, [`.github/workflows/publish.yml`](.github/workflows/publish.yml) automatically builds PRs and publishes `ghcr.io/zubtsov/my-pi` on pushes to `main` and `v*` tags.
+## License
 
-## Extending with mixins
-
-To add an extension, tool, or MCP server later, append its published `kind: mixin` reference under `kits:` in [`set.yaml`](set.yaml) and bump `version`:
-
-```yaml
-kits:
-  - ref: docker.io/sbx/pi:latest
-  - ref: ghcr.io/zubtsov/<mixin-name>:0.1.0
-```
+MIT — see [LICENSE](LICENSE).
