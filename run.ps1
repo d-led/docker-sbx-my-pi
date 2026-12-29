@@ -16,6 +16,9 @@ param(
     [int]$PiWebPort = 30141,
     [string]$SttModel = "tinyasr",
     [string]$TtsEngine = "piper",
+    [string]$Provider = "",
+    [string]$Model = "",
+    [string]$MetaApiKeyEnv = "",
     [switch]$NoOpen
 )
 
@@ -51,6 +54,128 @@ function ConvertTo-SandboxPath([string]$HostPath) {
     return $HostPath
 }
 
+function Get-SbxSecretSummary([string]$SandboxName) {
+    $result = [ordered]@{
+        ServiceNames = @()
+        MetaKeyEnv   = ""
+    }
+    $raw = (sbx secret ls --json 2>$null) -join ""
+    if (-not $raw -or -not $raw.Trim().StartsWith("{")) {
+        return [pscustomobject]$result
+    }
+    try {
+        $parsed = $raw | ConvertFrom-Json
+    } catch {
+        return [pscustomobject]$result
+    }
+    if ($parsed.secrets) {
+        $result.ServiceNames = @(
+            $parsed.secrets |
+                Where-Object { ($_.scope -eq "global" -or $_.scope -eq $SandboxName) -and $_.type -eq "service" } |
+                ForEach-Object { [string]$_.name } |
+                Select-Object -Unique
+        )
+    }
+    if ($parsed.custom_secrets) {
+        $metaSecrets = @(
+            $parsed.custom_secrets |
+                Where-Object {
+                    ($_.scope -eq "global" -or $_.scope -eq $SandboxName) -and
+                    $_.env -and
+                    ($_.targets -contains "api.meta.ai")
+                }
+        )
+        # Prefer sandbox-scoped over global, and Pi's native META_API_KEY over MODEL_API_KEY.
+        $preferred = $metaSecrets |
+            Sort-Object @{ Expression = { if ($_.scope -eq $SandboxName) { 0 } else { 1 } } },
+                        @{ Expression = { if ($_.env -eq "META_API_KEY") { 0 } elseif ($_.env -eq "MODEL_API_KEY") { 1 } else { 2 } } } |
+            Select-Object -First 1
+        if ($preferred) {
+            $result.MetaKeyEnv = [string]$preferred.env
+        }
+    }
+    return [pscustomobject]$result
+}
+
+function Set-PiDefaultProvider(
+    [string]$SandboxName,
+    [string]$ProviderName,
+    [string]$ModelName,
+    [string]$ApiKeyEnv,
+    [bool]$Force
+) {
+    $payload = [ordered]@{
+        provider  = $ProviderName
+        model     = $ModelName
+        apiKeyEnv = $ApiKeyEnv
+        force     = $Force
+    } | ConvertTo-Json -Compress
+    $payloadB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($payload))
+    $nodeScript = @"
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+const cfg = JSON.parse(Buffer.from("$payloadB64", "base64").toString("utf8"));
+const agentDir = path.join(os.homedir(), ".pi", "agent");
+fs.mkdirSync(agentDir, { recursive: true });
+
+function readJson(filePath) {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+let changed = false;
+if (cfg.provider === "meta" && cfg.apiKeyEnv && cfg.apiKeyEnv !== "META_API_KEY") {
+  const modelsPath = path.join(agentDir, "models.json");
+  const models = readJson(modelsPath);
+  if (!models["`$schema"]) models["`$schema"] = "https://pi.dev/schemas/models.schema.json";
+  if (!models.providers || typeof models.providers !== "object") models.providers = {};
+  const meta = models.providers.meta && typeof models.providers.meta === "object" ? models.providers.meta : {};
+  if (cfg.force || !meta.apiKey) {
+    meta.apiKey = "`$" + cfg.apiKeyEnv;
+    models.providers.meta = meta;
+    fs.writeFileSync(modelsPath, JSON.stringify(models, null, 2) + "\n", "utf8");
+    changed = true;
+  }
+}
+
+if (cfg.provider || cfg.model) {
+  const settingsPath = path.join(agentDir, "settings.json");
+  const settings = readJson(settingsPath);
+  if (!settings["`$schema"]) settings["`$schema"] = "https://pi.dev/schemas/settings.schema.json";
+  let settingsChanged = false;
+  if (cfg.provider && (cfg.force || !settings.defaultProvider)) {
+    settings.defaultProvider = cfg.provider;
+    settingsChanged = true;
+  }
+  if (cfg.model && (cfg.force || !settings.defaultModel)) {
+    settings.defaultModel = cfg.model;
+    settingsChanged = true;
+  }
+  if (settingsChanged) {
+    fs.writeFileSync(settingsPath, JSON.stringify(settings, null, 2) + "\n", "utf8");
+    changed = true;
+  }
+}
+
+process.stdout.write(changed ? "updated\n" : "unchanged\n");
+"@ -replace "`r`n", "`n"
+    $scriptB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($nodeScript))
+    $out = sbx exec --no-progress $SandboxName bash -lc "echo $scriptB64 | base64 -d | node"
+    if ($LASTEXITCODE -ne 0) {
+        Write-Warning "Could not configure Pi default provider in sandbox '$SandboxName'."
+        return
+    }
+    if ((($out -join "").Trim()) -eq "updated") {
+        $keyNote = if ($ApiKeyEnv) { " (via `$$ApiKeyEnv)" } else { "" }
+        Write-Host "Configured Pi default model: $ProviderName/$ModelName$keyNote."
+    }
+}
+
 if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {
     Write-Host "Installing uv (astral-sh.uv) via winget..."
     winget install --id astral-sh.uv -e --accept-package-agreements --accept-source-agreements
@@ -72,12 +197,35 @@ if (($sources -notcontains "*") -and ($sources -notcontains $kitPrefix)) {
     sbx settings set kit.allowedSources $escaped | Out-Null
 }
 
+# Resolve default LLM provider from explicit flags or existing sbx secrets.
+$secretSummary = Get-SbxSecretSummary -SandboxName $Sandbox
+$hasAnthropicSecret = $secretSummary.ServiceNames -contains "anthropic"
+$hasOtherLlmSecret = @($secretSummary.ServiceNames | Where-Object { $_ -in @("openai", "google", "openrouter", "groq", "mistral", "nebius", "xai") }).Count -gt 0
+$explicitProviderConfig = [bool]($Provider -or $Model -or $MetaApiKeyEnv)
+$resolvedMetaKeyEnv = if ($MetaApiKeyEnv) { $MetaApiKeyEnv } else { $secretSummary.MetaKeyEnv }
+$resolvedProvider = $Provider
+$resolvedModel = $Model
+if (-not $resolvedProvider) {
+    if ($MetaApiKeyEnv -or ($resolvedMetaKeyEnv -and -not $hasAnthropicSecret)) {
+        $resolvedProvider = "meta"
+    }
+}
+if ($resolvedProvider -eq "meta" -and -not $resolvedModel) {
+    $resolvedModel = "muse-ember-1.1"
+}
+
 # Create sandbox from ghcr.io/zubtsov/my-pi:latest if not present.
 $targetWs = if ($Workspace) { (Resolve-Path $Workspace).Path } else { (Get-Location).Path }
 $sandboxEntry = Get-SandboxEntry -Name $Sandbox
 if (-not $sandboxEntry) {
     Write-Host "Creating sandbox '$Sandbox' from ghcr.io/zubtsov/my-pi:latest ($targetWs)..."
-    sbx create --no-progress --name $Sandbox --kit-arg "host_browser_port=$BrowserPort" ghcr.io/zubtsov/my-pi:latest $targetWs
+    $createArgs = @("create", "--no-progress")
+    # Avoid interactive Anthropic credential prompt when using another provider or no anthropic secret is stored.
+    if (-not $hasAnthropicSecret -or ($resolvedProvider -and $resolvedProvider -ne "anthropic")) {
+        $createArgs += "--no-input"
+    }
+    $createArgs += @("--name", $Sandbox, "--kit-arg", "host_browser_port=$BrowserPort", "ghcr.io/zubtsov/my-pi:latest", $targetWs)
+    & sbx @createArgs
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     sbx policy allow network --sandbox $Sandbox --protocol tcp,udp "**" | Out-Null
     $sandboxEntry = Get-SandboxEntry -Name $Sandbox
@@ -86,6 +234,18 @@ if (-not $sandboxEntry) {
     if (-not [string]::Equals($mountedWs.TrimEnd('\', '/'), $targetWs.TrimEnd('\', '/'), [System.StringComparison]::OrdinalIgnoreCase)) {
         Write-Host "Note: existing sandbox '$Sandbox' is mounted to '$mountedWs' (not '$targetWs')."
     }
+}
+
+if ($resolvedProvider -eq "meta") {
+    if ($resolvedMetaKeyEnv) {
+        Set-PiDefaultProvider -SandboxName $Sandbox -ProviderName "meta" -ModelName $resolvedModel -ApiKeyEnv $resolvedMetaKeyEnv -Force $explicitProviderConfig
+    } else {
+        Write-Host "Note: No api.meta.ai secret found in sbx. Add your token with:"
+        Write-Host "  'YOUR_TOKEN' | sbx secret set-custom --host api.meta.ai --env META_API_KEY --header Authorization --value-stdin"
+    }
+} elseif (-not $hasAnthropicSecret -and -not $hasOtherLlmSecret -and -not $resolvedProvider) {
+    Write-Host "Note: No LLM provider secret found in sbx. To use Meta Muse Ember 1.1, run:"
+    Write-Host "  'YOUR_TOKEN' | sbx secret set-custom --host api.meta.ai --env META_API_KEY --header Authorization --value-stdin"
 }
 
 $sandboxCwd = if ($sandboxEntry -and $sandboxEntry.effective_working_dir) {

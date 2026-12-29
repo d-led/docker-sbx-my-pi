@@ -26,6 +26,16 @@ Run the full public MIT stack (`ghcr.io/zubtsov/my-pi:latest` + `host-browser-mc
 irm https://raw.githubusercontent.com/zubtsov/docker-sbx-my-pi/main/run.ps1 | iex
 ```
 
+### Using Meta Model API (`muse-ember-1.1`) instead of Anthropic
+
+Store your Meta API token once in `sbx` (avoid pasting raw keys into shell history):
+
+```powershell
+"YOUR_META_TOKEN" | sbx secret set-custom --host api.meta.ai --env META_API_KEY --header Authorization --value-stdin
+```
+
+`run.ps1` detects `META_API_KEY` (or `MODEL_API_KEY`) targeting `api.meta.ai`, skips the interactive `sbx create` Anthropic prompt (`--no-input`), and configures Pi's `~/.pi/agent/settings.json` (plus `~/.pi/agent/models.json` when using `MODEL_API_KEY`) to default to `meta/muse-ember-1.1`. You can also pass `-Provider meta -Model muse-ember-1.1` (and `-MetaApiKeyEnv MODEL_API_KEY`) when running `run.ps1` directly.
+
 ## Usage
 
 Allow kits from `ghcr.io/zubtsov/` once in `sbx`:
