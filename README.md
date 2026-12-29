@@ -18,6 +18,14 @@ To get full voice + visible Chrome parity on the host alongside this sandbox kit
 - **Local EN/DE/RU Speech Server:** [`zubtsov/local-speech-server`](https://github.com/zubtsov/local-speech-server) (`local-speech-server` on `127.0.0.1:7900`)
 - **Pi Web Voice Gateway & Extension:** [`zubtsov/pi-web-voice`](https://github.com/zubtsov/pi-web-voice) (`pi-web-voice` on `127.0.0.1:7860`)
 
+## Quick start (One-liner)
+
+Run the full public MIT stack (`ghcr.io/zubtsov/my-pi:latest` + `host-browser-mcp` + `local-speech-server` + `pi-web-voice`) on Windows PowerShell with no git clone required:
+
+```powershell
+irm https://raw.githubusercontent.com/zubtsov/docker-sbx-my-pi/main/run.ps1 | iex
+```
+
 ## Usage
 
 Allow kits from `ghcr.io/zubtsov/` once in `sbx`:
