@@ -15,8 +15,22 @@ Personal Docker Sandbox Kit (v3 `kind: set`) for the **Pi coding agent**, publis
 To get full voice + visible Chrome parity on the host alongside this sandbox kit:
 
 - **Host Browser MCP:** [`zubtsov/host-browser-mcp`](https://github.com/zubtsov/host-browser-mcp) (`host-browser-mcp` on `127.0.0.1:8765`)
-- **Local EN/DE/RU Speech Server:** [`zubtsov/local-speech-server`](https://github.com/zubtsov/local-speech-server) (`local-speech-server` on `127.0.0.1:7900`)
+- **Local EN/DE/RU Speech Server:** [`zubtsov/local-speech-server`](https://github.com/zubtsov/local-speech-server) (`local-speech-server` on `127.0.0.1:7900`, using `tinyasr.dll` published by [`zubtsov/tinyasr`](https://github.com/zubtsov/tinyasr))
 - **Pi Web Voice Gateway & Extension:** [`zubtsov/pi-web-voice`](https://github.com/zubtsov/pi-web-voice) (`pi-web-voice` on `127.0.0.1:7860`)
+
+## Related repositories
+
+Modular repositories involved in this stack (from [`zubtsov/wilhelm-kuenstlich#modular-repositories`](https://github.com/zubtsov/wilhelm-kuenstlich#modular-repositories)):
+
+| Component | Repository | License | Artifact / Purpose |
+|---|---|---|---|
+| **Pi Sandbox Kit (`set`)** | [`zubtsov/docker-sbx-my-pi`](https://github.com/zubtsov/docker-sbx-my-pi) | MIT | `ghcr.io/zubtsov/my-pi:latest` + one-liner `run.ps1` |
+| **Pi Web Mixin** | [`zubtsov/docker-sbx-pi-web`](https://github.com/zubtsov/docker-sbx-pi-web) | MIT | `ghcr.io/zubtsov/sbx-pi-web:latest` (pre-baked `@agegr/pi-web`) |
+| **Host Browser MCP + Mixin** | [`zubtsov/host-browser-mcp`](https://github.com/zubtsov/host-browser-mcp) | MIT | Visible Windows Chrome BiDi MCP (`:8765`) + `ghcr.io/zubtsov/sbx-host-browser:latest` |
+| **Local Speech Server** | [`zubtsov/local-speech-server`](https://github.com/zubtsov/local-speech-server) | MIT | EN/DE/RU STT (`tinyasr`, `faster-whisper`) & TTS (`piper`, `neutts-mini`, `kartoffel-nano`) (`:7900`) |
+| **Pi Web Voice Gateway** | [`zubtsov/pi-web-voice`](https://github.com/zubtsov/pi-web-voice) | MIT | Voice Dock reverse-proxy gateway (`:7860`), `--sandbox` bridge & Docker `sbx login` UI |
+| **TinyASR Windows Binaries** | [`zubtsov/tinyasr`](https://github.com/zubtsov/tinyasr) | Apache-2.0 | Fork of [`dkaraush/tinyasr`](https://github.com/dkaraush/tinyasr) publishing MSVC x64 `tinyasr.dll` GitHub Releases |
+| **Archived monorepo** | [`zubtsov/wilhelm-kuenstlich`](https://github.com/zubtsov/wilhelm-kuenstlich) | — | Original monolithic repository, now archived and modularized |
 
 ## Quick start (One-liner)
 
