@@ -281,12 +281,13 @@ Write-Host "Ensuring default EN/DE/RU Piper voices..."
 uvx --python 3.14 --from $speechServerSpec local-speech-download-voices
 
 # Launch host-browser-mcp, local-speech-server, and pi-web-voice (--sandbox manages pi-web & port publishing).
+$browserDataDir = (Join-Path $targetWs ".host-browser").TrimEnd('\', '/')
 $children = @()
 try {
-    Write-Host "Starting host-browser-mcp on http://127.0.0.1:$BrowserPort/mcp ..."
+    Write-Host "Starting host-browser-mcp on http://127.0.0.1:$BrowserPort/mcp (state: $browserDataDir) ..."
     $children += Start-Process -FilePath "uvx" -ArgumentList @(
         "--python", "3.14", "--from", "git+https://github.com/zubtsov/host-browser-mcp.git",
-        "host-browser-mcp", "--port", "$BrowserPort"
+        "host-browser-mcp", "--port", "$BrowserPort", "--user-data-dir", "`"$browserDataDir`""
     ) -NoNewWindow -PassThru
 
     Write-Host "Starting local-speech-server on http://127.0.0.1:$SpeechPort (STT=$SttModel, TTS=$TtsEngine)..."
