@@ -274,9 +274,11 @@ if ($sandboxCwd) {
     $uiUrl = "$uiUrl/?cwd=$([uri]::EscapeDataString($sandboxCwd))"
 }
 
-# Ensure default Piper voices exist.
+# Ensure default Piper voices exist and install optional TTS extras (NeuTTS Mini 1, Kartoffel Nano)
+# so switching engines in Host & Voice settings works without missing-module warnings.
+$speechServerSpec = "local-speech-server[all-tts] @ git+https://github.com/zubtsov/local-speech-server.git"
 Write-Host "Ensuring default EN/DE/RU Piper voices..."
-uvx --python 3.14 --from "git+https://github.com/zubtsov/local-speech-server.git" local-speech-download-voices
+uvx --python 3.14 --from $speechServerSpec local-speech-download-voices
 
 # Launch host-browser-mcp, local-speech-server, and pi-web-voice (--sandbox manages pi-web & port publishing).
 $children = @()
@@ -289,7 +291,7 @@ try {
 
     Write-Host "Starting local-speech-server on http://127.0.0.1:$SpeechPort (STT=$SttModel, TTS=$TtsEngine)..."
     $children += Start-Process -FilePath "uvx" -ArgumentList @(
-        "--python", "3.14", "--from", "git+https://github.com/zubtsov/local-speech-server.git",
+        "--python", "3.14", "--from", "`"$speechServerSpec`"",
         "local-speech-server", "--port", "$SpeechPort", "--stt-model", $SttModel, "--tts-engine", $TtsEngine
     ) -NoNewWindow -PassThru
 
