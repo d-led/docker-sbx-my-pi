@@ -228,11 +228,27 @@ if (-not $sandboxEntry) {
     & sbx @createArgs
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     sbx policy allow network --sandbox $Sandbox --protocol tcp,udp "**" | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        Write-Warning "Could not add wildcard outbound network policy for sandbox '$Sandbox' (exit code $LASTEXITCODE)."
+    }
     $sandboxEntry = Get-SandboxEntry -Name $Sandbox
 } elseif ($sandboxEntry.workspaces -and $sandboxEntry.workspaces.Count -gt 0) {
     $mountedWs = [string]$sandboxEntry.workspaces[0]
     if (-not [string]::Equals($mountedWs.TrimEnd('\', '/'), $targetWs.TrimEnd('\', '/'), [System.StringComparison]::OrdinalIgnoreCase)) {
         Write-Host "Note: existing sandbox '$Sandbox' is mounted to '$mountedWs' (not '$targetWs')."
+    }
+}
+
+# sbx normalizes host.docker.internal:<port> to localhost:<port> during policy checks,
+# so ensure localhost:$BrowserPort is allowed even for pre-existing sandboxes.
+$browserTarget = "localhost:$BrowserPort"
+sbx policy check network --sandbox $Sandbox $browserTarget *> $null
+if ($LASTEXITCODE -ne 0) {
+    sbx policy allow network --sandbox $Sandbox $browserTarget | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        Write-Warning "Could not allow '$browserTarget' for sandbox '$Sandbox' (exit code $LASTEXITCODE)."
+    } else {
+        Write-Host "Allowed '$browserTarget' in sbx policy for sandbox '$Sandbox'."
     }
 }
 
