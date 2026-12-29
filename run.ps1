@@ -1,8 +1,8 @@
 # Public MIT one-liner launcher for the composed my-pi bundle:
 #   * ghcr.io/zubtsov/my-pi:latest   (docker.io/sbx/pi + sbx-pi-web + sbx-host-browser)
 #   * zubtsov/host-browser-mcp       (visible host Chrome BiDi MCP on :8765)
-#   * zubtsov/local-speech-server    (local EN/DE/RU STT/TTS server on :7900)
-#   * zubtsov/pi-web-voice           (Voice Dock reverse-proxy gateway on :7860)
+#   * zubtsov/local-speech-server    (local EN/DE/RU STT/TTS server on :7900, TinyASR auto-downloads verified DLL)
+#   * zubtsov/pi-web-voice           (Voice Dock reverse-proxy gateway on :7860 with --sandbox management)
 #
 # Run directly from Windows PowerShell (no git clone required):
 #   irm https://raw.githubusercontent.com/zubtsov/docker-sbx-my-pi/main/run.ps1 | iex
@@ -14,7 +14,7 @@ param(
     [int]$SpeechPort = 7900,
     [int]$BrowserPort = 8765,
     [int]$PiWebPort = 30141,
-    [string]$SttModel = "small",
+    [string]$SttModel = "tinyasr",
     [string]$TtsEngine = "piper",
     [switch]$NoOpen
 )
@@ -62,7 +62,7 @@ if ($existing -notmatch [regex]::Escape($Sandbox)) {
 Write-Host "Ensuring default EN/DE/RU Piper voices..."
 uvx --python 3.14 --from "git+https://github.com/zubtsov/local-speech-server.git" local-speech-download-voices
 
-# Launch host-browser-mcp, local-speech-server, sandbox pi-web, and pi-web-voice.
+# Launch host-browser-mcp, local-speech-server, and pi-web-voice (--sandbox manages pi-web & port publishing).
 $children = @()
 try {
     Write-Host "Starting host-browser-mcp on http://127.0.0.1:$BrowserPort/mcp ..."
@@ -71,33 +71,22 @@ try {
         "host-browser-mcp", "--port", "$BrowserPort"
     ) -NoNewWindow -PassThru
 
-    Write-Host "Starting local-speech-server on http://127.0.0.1:$SpeechPort ..."
+    Write-Host "Starting local-speech-server on http://127.0.0.1:$SpeechPort (STT=$SttModel, TTS=$TtsEngine)..."
     $children += Start-Process -FilePath "uvx" -ArgumentList @(
         "--python", "3.14", "--from", "git+https://github.com/zubtsov/local-speech-server.git",
         "local-speech-server", "--port", "$SpeechPort", "--stt-model", $SttModel, "--tts-engine", $TtsEngine
     ) -NoNewWindow -PassThru
 
-    Write-Host "Starting pre-baked @agegr/pi-web inside sandbox '$Sandbox' on :$PiWebPort ..."
-    $children += Start-Process -FilePath "sbx" -ArgumentList @(
-        "exec", "--no-progress", $Sandbox, "env",
-        "PI_WEB_HOSTNAME=0.0.0.0", "PORT=$PiWebPort", "PI_WEB_NO_OPEN=1",
-        "PI_WEB_ALLOWED_HOSTS=127.0.0.1,localhost",
-        "pi-web", "--port", "$PiWebPort", "--hostname", "0.0.0.0", "--no-open"
-    ) -NoNewWindow -PassThru
-
-    Start-Sleep -Seconds 2
-    sbx port publish $Sandbox "${PiWebPort}:${PiWebPort}/tcp4" | Out-Null
-
     if (-not $NoOpen) {
         Start-Process "http://127.0.0.1:$UiPort"
     }
-    Write-Host "Starting pi-web-voice gateway on http://127.0.0.1:$UiPort (Ctrl+C to stop)..."
+    Write-Host "Starting pi-web-voice gateway for sandbox '$Sandbox' on http://127.0.0.1:$UiPort (Ctrl+C to stop)..."
     uvx --python 3.14 --from "git+https://github.com/zubtsov/pi-web-voice.git" pi-web-voice `
-        --pi-web-url "http://127.0.0.1:$PiWebPort" `
+        --sandbox $Sandbox `
+        --sandbox-port $PiWebPort `
         --speech-server-url "http://127.0.0.1:$SpeechPort" `
         --port $UiPort
 } finally {
-    sbx port unpublish $Sandbox "${PiWebPort}:${PiWebPort}/tcp4" 2>$null | Out-Null
     foreach ($p in $children) {
         if ($p -and -not $p.HasExited) {
             Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
