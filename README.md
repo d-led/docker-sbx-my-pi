@@ -30,7 +30,6 @@ Modular repositories involved in this stack (from [`zubtsov/wilhelm-kuenstlich#m
 | **Local Speech Server** | [`zubtsov/local-speech-server`](https://github.com/zubtsov/local-speech-server) | MIT | EN/DE/RU STT (`tinyasr`, `faster-whisper`) & TTS (`piper`, `neutts-mini`, `kartoffel-nano`) (`:7900`) |
 | **Pi Web Voice Gateway** | [`zubtsov/pi-web-voice`](https://github.com/zubtsov/pi-web-voice) | MIT | Voice Dock reverse-proxy gateway (`:7860`), `--sandbox` bridge & Docker `sbx login` UI |
 | **TinyASR Windows Binaries** | [`zubtsov/tinyasr`](https://github.com/zubtsov/tinyasr) | Apache-2.0 | Fork of [`dkaraush/tinyasr`](https://github.com/dkaraush/tinyasr) publishing MSVC x64 `tinyasr.dll` GitHub Releases |
-| **Archived monorepo** | [`zubtsov/wilhelm-kuenstlich`](https://github.com/zubtsov/wilhelm-kuenstlich) | — | Original monolithic repository, now archived and modularized |
 
 ## Quick start (One-liner)
 
