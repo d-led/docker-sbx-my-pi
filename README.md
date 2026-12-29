@@ -40,6 +40,8 @@ Run the full public MIT stack (`ghcr.io/zubtsov/my-pi:latest` + `host-browser-mc
 irm https://raw.githubusercontent.com/zubtsov/docker-sbx-my-pi/main/run.ps1 | iex
 ```
 
+Pressing `Ctrl+C` or closing the PowerShell window automatically stops the sandbox (`sbx stop`), unpublishes its `pi-web` port mappings, and stops all host-side services (`host-browser-mcp`, its Chrome profile window, `local-speech-server`, and `pi-web-voice`) until the next run. Sandbox state is preserved and restarts automatically on the next launch.
+
 ### Using Meta Model API (`muse-ember-1.1`) instead of Anthropic
 
 Store your Meta API token once in `sbx` (avoid pasting raw keys into shell history):

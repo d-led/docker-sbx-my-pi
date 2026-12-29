@@ -176,6 +176,356 @@ process.stdout.write(changed ? "updated\n" : "unchanged\n");
     }
 }
 
+function Get-HostPowerShellExe {
+    $currentPath = $null
+    try {
+        $currentPath = (Get-Process -Id $PID -ErrorAction Stop).Path
+    } catch {}
+    if ($currentPath) {
+        $leaf = [System.IO.Path]::GetFileName($currentPath)
+        if ($leaf -ieq "powershell.exe" -or $leaf -ieq "pwsh.exe") {
+            return $currentPath
+        }
+    }
+    $psCmd = Get-Command powershell.exe -ErrorAction SilentlyContinue
+    if ($psCmd) { return $psCmd.Source }
+    $pwshCmd = Get-Command pwsh.exe -ErrorAction SilentlyContinue
+    if ($pwshCmd) { return $pwshCmd.Source }
+    return "powershell.exe"
+}
+
+function Save-SessionState {
+    param(
+        [string]$StateFile,
+        [System.Collections.IDictionary]$State
+    )
+    $tmpFile = "$StateFile.tmp"
+    $json = $State | ConvertTo-Json -Depth 5
+    [System.IO.File]::WriteAllText($tmpFile, $json, [System.Text.Encoding]::UTF8)
+    Move-Item -LiteralPath $tmpFile -Destination $StateFile -Force
+}
+
+function Get-CleanupScriptText {
+    return @'
+param(
+    [Parameter(Mandatory = $true)][string]$StateFile,
+    [int]$WatchPid = 0,
+    [int]$GraceSeconds = 5
+)
+
+$ErrorActionPreference = "Continue"
+
+function Normalize-FsPath([string]$PathValue) {
+    if (-not $PathValue) { return "" }
+    try {
+        return [System.IO.Path]::GetFullPath($PathValue).TrimEnd('\', '/')
+    } catch {
+        return $PathValue.TrimEnd('\', '/')
+    }
+}
+
+function Get-UserDataDirFromCmdLine([string]$CmdLine) {
+    if (-not $CmdLine) { return "" }
+    $patterns = @(
+        '(?i)(?:^|\s)"--user-data-dir=([^"]+)"',
+        "(?i)(?:^|\s)'--user-data-dir=([^']+)'",
+        '(?i)(?:^|\s)--user-data-dir(?:=|\s+)(?:"([^"]+)"|''([^'']+)''|([^\s"'']+))'
+    )
+    foreach ($pattern in $patterns) {
+        $m = [regex]::Match($CmdLine, $pattern)
+        if ($m.Success) {
+            for ($i = 1; $i -lt $m.Groups.Count; $i++) {
+                if ($m.Groups[$i].Success -and $m.Groups[$i].Value) {
+                    return $m.Groups[$i].Value.Trim()
+                }
+            }
+        }
+    }
+    return ""
+}
+
+function Test-ProcessAlive([int]$ProcId) {
+    if ($ProcId -le 0) { return $false }
+    try {
+        $p = Get-Process -Id $ProcId -ErrorAction Stop
+        return (-not $p.HasExited)
+    } catch {
+        return $false
+    }
+}
+
+function Wait-PidsExit([int[]]$Pids, [int]$TimeoutSeconds) {
+    $deadline = (Get-Date).AddSeconds([Math]::Max(0, $TimeoutSeconds))
+    while ((Get-Date) -lt $deadline) {
+        $alive = @($Pids | Where-Object { Test-ProcessAlive -ProcId $_ })
+        if ($alive.Count -eq 0) { return @() }
+        Start-Sleep -Milliseconds 150
+    }
+    return @($Pids | Where-Object { Test-ProcessAlive -ProcId $_ })
+}
+
+function Stop-ProcessTree([int]$ProcId, [switch]$Force) {
+    if ($ProcId -le 0) { return }
+    $taskkillArgs = @("/PID", "$ProcId")
+    if ($Force) {
+        $taskkillArgs += @("/T", "/F")
+    }
+    try {
+        & taskkill.exe @taskkillArgs 2>$null | Out-Null
+    } catch {}
+}
+
+function Stop-ProfileChromeProcesses([string]$BrowserDataDir) {
+    $targetDir = Normalize-FsPath $BrowserDataDir
+    if (-not $targetDir) { return }
+    try {
+        $chromeProcs = @(Get-CimInstance Win32_Process -Filter "Name = 'chrome.exe'" -ErrorAction Stop)
+    } catch {
+        return
+    }
+    if ($chromeProcs.Count -eq 0) { return }
+    $matched = @{}
+    foreach ($proc in $chromeProcs) {
+        $rawDir = Get-UserDataDirFromCmdLine ([string]$proc.CommandLine)
+        if ($rawDir -and [string]::Equals((Normalize-FsPath $rawDir), $targetDir, [System.StringComparison]::OrdinalIgnoreCase)) {
+            $matched[[int]$proc.ProcessId] = [int]$proc.ParentProcessId
+        }
+    }
+    if ($matched.Count -eq 0) { return }
+    $changed = $true
+    while ($changed) {
+        $changed = $false
+        foreach ($proc in $chromeProcs) {
+            $procId = [int]$proc.ProcessId
+            $parentId = [int]$proc.ParentProcessId
+            if (-not $matched.ContainsKey($procId) -and $matched.ContainsKey($parentId)) {
+                $matched[$procId] = $parentId
+                $changed = $true
+            }
+        }
+    }
+    $allIds = @($matched.Keys | Sort-Object)
+    $rootIds = @($allIds | Where-Object { -not $matched.ContainsKey($matched[$_]) })
+    if ($rootIds.Count -eq 0) { $rootIds = $allIds }
+    foreach ($id in $rootIds) {
+        Stop-ProcessTree -ProcId $id
+    }
+    $remaining = Wait-PidsExit -Pids $allIds -TimeoutSeconds 2
+    foreach ($id in $remaining) {
+        Stop-ProcessTree -ProcId $id -Force
+    }
+}
+
+function Stop-MatchingOrphanProcesses($State) {
+    if (-not $State.startedAtUtc) { return }
+    try {
+        $startedUtc = ([DateTimeOffset]::Parse([string]$State.startedAtUtc)).UtcDateTime.AddSeconds(-2)
+    } catch {
+        return
+    }
+    $targetBrowserDir = Normalize-FsPath ([string]$State.browserDataDir)
+    $browserPort = [int]$State.browserPort
+    $speechPort = [int]$State.speechPort
+    $uiPort = [int]$State.uiPort
+    $sandboxName = [string]$State.sandbox
+    $allowedNames = @(
+        "uvx.exe", "uv.exe", "python.exe",
+        "host-browser-mcp.exe", "local-speech-server.exe", "pi-web-voice.exe"
+    )
+    try {
+        $procs = @(Get-CimInstance Win32_Process -ErrorAction Stop)
+    } catch {
+        return
+    }
+    $targetPids = New-Object System.Collections.Generic.HashSet[int]
+    foreach ($proc in $procs) {
+        $procId = [int]$proc.ProcessId
+        if ($procId -eq $PID) { continue }
+        $name = ([string]$proc.Name).ToLowerInvariant()
+        if ($allowedNames -notcontains $name) { continue }
+        if (-not $proc.CreationDate) { continue }
+        try {
+            $createdUtc = ([DateTime]$proc.CreationDate).ToUniversalTime()
+        } catch {
+            continue
+        }
+        if ($createdUtc -lt $startedUtc) { continue }
+        $cmd = [string]$proc.CommandLine
+        if (-not $cmd) { continue }
+
+        $isBrowser = ($cmd -match '(?i)host-browser-mcp') -and
+                     ($cmd -match "(?i)--port\s+$browserPort(?:\s|$)")
+        if ($isBrowser -and $targetBrowserDir) {
+            $cmdBrowserDir = Get-UserDataDirFromCmdLine $cmd
+            if ($cmdBrowserDir) {
+                $isBrowser = [string]::Equals((Normalize-FsPath $cmdBrowserDir), $targetBrowserDir, [System.StringComparison]::OrdinalIgnoreCase)
+            }
+        }
+        $isSpeech = ($cmd -match '(?i)local-speech-server') -and
+                    ($cmd -match "(?i)--port\s+$speechPort(?:\s|$)")
+        $isGateway = ($cmd -match '(?i)pi-web-voice') -and
+                     ($cmd -match "(?i)--sandbox\s+(['""]?)$([regex]::Escape($sandboxName))\1(?:\s|$)") -and
+                     ($cmd -match "(?i)--port\s+$uiPort(?:\s|$)")
+        if ($isBrowser -or $isSpeech -or $isGateway) {
+            $null = $targetPids.Add($procId)
+        }
+    }
+    foreach ($id in $targetPids) {
+        if (Test-ProcessAlive -ProcId $id) {
+            Stop-ProcessTree -ProcId $id -Force
+        }
+    }
+}
+
+$isWatchdog = ($WatchPid -gt 0)
+if ($isWatchdog) {
+    try {
+        $parent = Get-Process -Id $WatchPid -ErrorAction Stop
+        $null = $parent.WaitForExit()
+    } catch {}
+    Start-Sleep -Milliseconds 100
+}
+
+if (-not (Test-Path -LiteralPath $StateFile)) {
+    exit 0
+}
+
+try {
+    $state = Get-Content -LiteralPath $StateFile -Raw -Encoding UTF8 | ConvertFrom-Json
+} catch {
+    exit 0
+}
+
+$doneFile = [string]$state.doneFile
+$runDir = [string]$state.runDir
+$runId = [string]$state.runId
+$mutexName = "Local\my-pi-cleanup-$runId"
+$mutex = $null
+$hasLock = $false
+
+try {
+    $mutex = New-Object System.Threading.Mutex($false, $mutexName)
+    try {
+        $hasLock = $mutex.WaitOne(30000)
+    } catch [System.Threading.AbandonedMutexException] {
+        $hasLock = $true
+    }
+    if (-not $hasLock) { exit 0 }
+
+    if ($doneFile -and (Test-Path -LiteralPath $doneFile)) {
+        exit 0
+    }
+
+    if (-not (Test-Path -LiteralPath $StateFile)) {
+        exit 0
+    }
+    $state = Get-Content -LiteralPath $StateFile -Raw -Encoding UTF8 | ConvertFrom-Json
+    $sandboxName = [string]$state.sandbox
+    $piWebPort = [int]$state.piWebPort
+    $sbxExe = if ($state.sbxPath -and (Test-Path -LiteralPath ([string]$state.sbxPath))) { [string]$state.sbxPath } else { "sbx" }
+    $childPids = @()
+    if ($state.childPids) {
+        $childPids = @($state.childPids | ForEach-Object { [int]$_ } | Where-Object { $_ -gt 0 } | Select-Object -Unique)
+    }
+
+    if (-not $isWatchdog) {
+        Write-Host "Stopping host-side services and sandbox '$sandboxName'..."
+    }
+
+    $remaining = @()
+    if ($childPids.Count -gt 0) {
+        $remaining = Wait-PidsExit -Pids $childPids -TimeoutSeconds $GraceSeconds
+        foreach ($id in $remaining) {
+            Stop-ProcessTree -ProcId $id -Force
+        }
+    }
+
+    Stop-MatchingOrphanProcesses -State $state
+    Stop-ProfileChromeProcesses -BrowserDataDir ([string]$state.browserDataDir)
+
+    if ($sandboxName) {
+        $entry = $null
+        try {
+            $raw = (& $sbxExe ls --json 2>$null) -join ""
+            if ($raw -and $raw.Trim().StartsWith("[")) {
+                $items = $raw | ConvertFrom-Json
+                foreach ($item in $items) {
+                    if ($item.name -eq $sandboxName) {
+                        $entry = $item
+                        break
+                    }
+                }
+            }
+        } catch {}
+
+        if ($entry) {
+            if ($piWebPort -gt 0 -and $entry.ports) {
+                $portSpecs = @(
+                    $entry.ports |
+                        Where-Object { [int]$_.sandbox_port -eq $piWebPort } |
+                        ForEach-Object {
+                            $proto = if ($_.protocol) { [string]$_.protocol } else { "tcp4" }
+                            "$($_.host_port):$($_.sandbox_port)/$proto"
+                        } |
+                        Select-Object -Unique
+                )
+                foreach ($spec in $portSpecs) {
+                    try {
+                        & $sbxExe port unpublish $sandboxName $spec 2>$null | Out-Null
+                    } catch {}
+                }
+            }
+            if ($entry.status -eq "running") {
+                try {
+                    & $sbxExe stop $sandboxName 2>$null | Out-Null
+                    if ($LASTEXITCODE -ne 0 -and $isWatchdog) {
+                        Start-Sleep -Seconds 1
+                        & $sbxExe stop $sandboxName 2>$null | Out-Null
+                    }
+                } catch {}
+                if (-not $isWatchdog) {
+                    Write-Host "Stopped sandbox '$sandboxName'."
+                }
+            }
+        }
+    }
+
+    if ($doneFile) {
+        try {
+            [System.IO.File]::WriteAllText($doneFile, "done", [System.Text.Encoding]::UTF8)
+        } catch {}
+    }
+} finally {
+    if ($hasLock -and $mutex) {
+        try { $mutex.ReleaseMutex() } catch {}
+    }
+    if ($mutex) {
+        $mutex.Dispose()
+    }
+    if ($isWatchdog -and $runDir -and (Test-Path -LiteralPath $runDir)) {
+        try {
+            Remove-Item -LiteralPath $runDir -Recurse -Force -ErrorAction SilentlyContinue
+        } catch {}
+    }
+}
+'@
+}
+
+function Start-CleanupWatchdog {
+    param(
+        [string]$CleanupScript,
+        [string]$StateFile,
+        [int]$WatchPid
+    )
+    $psExe = Get-HostPowerShellExe
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $psExe
+    $psi.Arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$CleanupScript`" -StateFile `"$StateFile`" -WatchPid $WatchPid"
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    return [System.Diagnostics.Process]::Start($psi)
+}
+
 if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {
     Write-Host "Installing uv (astral-sh.uv) via winget..."
     winget install --id astral-sh.uv -e --accept-package-agreements --accept-source-agreements
@@ -252,63 +602,117 @@ if ($LASTEXITCODE -ne 0) {
     }
 }
 
-if ($resolvedProvider -eq "meta") {
-    if ($resolvedMetaKeyEnv) {
-        Set-PiDefaultProvider -SandboxName $Sandbox -ProviderName "meta" -ModelName $resolvedModel -ApiKeyEnv $resolvedMetaKeyEnv -Force $explicitProviderConfig
-    } else {
-        Write-Host "Note: No api.meta.ai secret found in sbx. Add your token with:"
-        Write-Host "  'YOUR_TOKEN' | sbx secret set-custom --host api.meta.ai --env META_API_KEY --header Authorization --value-stdin"
-    }
-} elseif (-not $hasAnthropicSecret -and -not $hasOtherLlmSecret -and -not $resolvedProvider) {
-    Write-Host "Note: No LLM provider secret found in sbx. To use Meta Muse Ember 1.1, run:"
-    Write-Host "  'YOUR_TOKEN' | sbx secret set-custom --host api.meta.ai --env META_API_KEY --header Authorization --value-stdin"
-}
+$uvxExe = (Get-Command uvx).Source
+$sbxExe = (Get-Command sbx).Source
 
-$sandboxCwd = if ($sandboxEntry -and $sandboxEntry.effective_working_dir) {
-    [string]$sandboxEntry.effective_working_dir
-} else {
-    ConvertTo-SandboxPath -HostPath $targetWs
-}
-$uiUrl = "http://127.0.0.1:$UiPort"
-if ($sandboxCwd) {
-    $uiUrl = "$uiUrl/?cwd=$([uri]::EscapeDataString($sandboxCwd))"
-}
-
-# Ensure default Piper voices exist and install optional TTS extras (NeuTTS Mini 1, Kartoffel Nano)
-# so switching engines in Host & Voice settings works without missing-module warnings.
-$speechServerSpec = "local-speech-server[all-tts] @ git+https://github.com/zubtsov/local-speech-server.git"
-Write-Host "Ensuring default EN/DE/RU Piper voices..."
-uvx --python 3.14 --from $speechServerSpec local-speech-download-voices
-
-# Launch host-browser-mcp, local-speech-server, and pi-web-voice (--sandbox manages pi-web & port publishing).
 $browserDataDir = (Join-Path $targetWs ".host-browser").TrimEnd('\', '/')
+$runId = [guid]::NewGuid().ToString("N")
+$runDir = Join-Path (Join-Path $env:TEMP "docker-sbx-my-pi") $runId
+New-Item -ItemType Directory -Path $runDir -Force | Out-Null
+$cleanupScript = Join-Path $runDir "cleanup.ps1"
+$stateFile = Join-Path $runDir "state.json"
+$doneFile = Join-Path $runDir "done"
+[System.IO.File]::WriteAllText($cleanupScript, (Get-CleanupScriptText), [System.Text.Encoding]::UTF8)
+
+$sessionState = [ordered]@{
+    runId          = $runId
+    runDir         = $runDir
+    doneFile       = $doneFile
+    sandbox        = $Sandbox
+    piWebPort      = $PiWebPort
+    browserPort    = $BrowserPort
+    speechPort     = $SpeechPort
+    uiPort         = $UiPort
+    browserDataDir = $browserDataDir
+    sbxPath        = $sbxExe
+    startedAtUtc   = ""
+    childPids      = @()
+}
+Save-SessionState -StateFile $stateFile -State $sessionState
+$watchdogProc = Start-CleanupWatchdog -CleanupScript $cleanupScript -StateFile $stateFile -WatchPid $PID
+
 $children = @()
 try {
+    if ($resolvedProvider -eq "meta") {
+        if ($resolvedMetaKeyEnv) {
+            Set-PiDefaultProvider -SandboxName $Sandbox -ProviderName "meta" -ModelName $resolvedModel -ApiKeyEnv $resolvedMetaKeyEnv -Force $explicitProviderConfig
+        } else {
+            Write-Host "Note: No api.meta.ai secret found in sbx. Add your token with:"
+            Write-Host "  'YOUR_TOKEN' | sbx secret set-custom --host api.meta.ai --env META_API_KEY --header Authorization --value-stdin"
+        }
+    } elseif (-not $hasAnthropicSecret -and -not $hasOtherLlmSecret -and -not $resolvedProvider) {
+        Write-Host "Note: No LLM provider secret found in sbx. To use Meta Muse Ember 1.1, run:"
+        Write-Host "  'YOUR_TOKEN' | sbx secret set-custom --host api.meta.ai --env META_API_KEY --header Authorization --value-stdin"
+    }
+
+    $sandboxCwd = if ($sandboxEntry -and $sandboxEntry.effective_working_dir) {
+        [string]$sandboxEntry.effective_working_dir
+    } else {
+        ConvertTo-SandboxPath -HostPath $targetWs
+    }
+    $uiUrl = "http://127.0.0.1:$UiPort"
+    if ($sandboxCwd) {
+        $uiUrl = "$uiUrl/?cwd=$([uri]::EscapeDataString($sandboxCwd))"
+    }
+
+    # Ensure default Piper voices exist and install optional TTS extras (NeuTTS Mini 1, Kartoffel Nano)
+    # so switching engines in Host & Voice settings works without missing-module warnings.
+    $speechServerSpec = "local-speech-server[all-tts] @ git+https://github.com/zubtsov/local-speech-server.git"
+    Write-Host "Ensuring default EN/DE/RU Piper voices..."
+    & $uvxExe --python 3.14 --from $speechServerSpec local-speech-download-voices
+
+    # Launch host-browser-mcp, local-speech-server, and pi-web-voice (--sandbox manages pi-web & port publishing).
+    $sessionState.startedAtUtc = [DateTimeOffset]::UtcNow.ToString("o")
+    Save-SessionState -StateFile $stateFile -State $sessionState
+
     Write-Host "Starting host-browser-mcp on http://127.0.0.1:$BrowserPort/mcp (state: $browserDataDir) ..."
-    $children += Start-Process -FilePath "uvx" -ArgumentList @(
+    $browserProc = Start-Process -FilePath $uvxExe -ArgumentList @(
         "--python", "3.14", "--from", "git+https://github.com/zubtsov/host-browser-mcp.git",
         "host-browser-mcp", "--port", "$BrowserPort", "--user-data-dir", "`"$browserDataDir`""
     ) -NoNewWindow -PassThru
+    $null = $browserProc.Handle
+    $children += $browserProc
+    $sessionState.childPids = @($children | ForEach-Object { [int]$_.Id })
+    Save-SessionState -StateFile $stateFile -State $sessionState
 
     Write-Host "Starting local-speech-server on http://127.0.0.1:$SpeechPort (STT=$SttModel, TTS=$TtsEngine)..."
-    $children += Start-Process -FilePath "uvx" -ArgumentList @(
+    $speechProc = Start-Process -FilePath $uvxExe -ArgumentList @(
         "--python", "3.14", "--from", "`"$speechServerSpec`"",
         "local-speech-server", "--port", "$SpeechPort", "--stt-model", $SttModel, "--tts-engine", $TtsEngine
     ) -NoNewWindow -PassThru
+    $null = $speechProc.Handle
+    $children += $speechProc
+    $sessionState.childPids = @($children | ForEach-Object { [int]$_.Id })
+    Save-SessionState -StateFile $stateFile -State $sessionState
 
     if (-not $NoOpen) {
         Start-Process $uiUrl
     }
-    Write-Host "Starting pi-web-voice gateway for sandbox '$Sandbox' on $uiUrl (Ctrl+C to stop)..."
-    uvx --python 3.14 --from "git+https://github.com/zubtsov/pi-web-voice.git" pi-web-voice `
-        --sandbox $Sandbox `
-        --sandbox-port $PiWebPort `
-        --speech-server-url "http://127.0.0.1:$SpeechPort" `
-        --port $UiPort
+    Write-Host "Starting pi-web-voice gateway for sandbox '$Sandbox' on $uiUrl (Ctrl+C or close window to stop)..."
+    $piWebProc = Start-Process -FilePath $uvxExe -ArgumentList @(
+        "--python", "3.14", "--from", "git+https://github.com/zubtsov/pi-web-voice.git",
+        "pi-web-voice",
+        "--sandbox", "`"$Sandbox`"",
+        "--sandbox-port", "$PiWebPort",
+        "--speech-server-url", "http://127.0.0.1:$SpeechPort",
+        "--port", "$UiPort"
+    ) -NoNewWindow -PassThru
+    $null = $piWebProc.Handle
+    $children += $piWebProc
+    $sessionState.childPids = @($children | ForEach-Object { [int]$_.Id })
+    Save-SessionState -StateFile $stateFile -State $sessionState
+
+    while (-not $piWebProc.HasExited) {
+        Start-Sleep -Milliseconds 200
+    }
 } finally {
-    foreach ($p in $children) {
-        if ($p -and -not $p.HasExited) {
-            Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
-        }
+    if ((Test-Path -LiteralPath $cleanupScript) -and (Test-Path -LiteralPath $stateFile)) {
+        & $cleanupScript -StateFile $stateFile -GraceSeconds 5
+    }
+    if ($watchdogProc -and -not $watchdogProc.HasExited) {
+        Stop-Process -Id $watchdogProc.Id -Force -ErrorAction SilentlyContinue
+    }
+    if ($runDir -and (Test-Path -LiteralPath $runDir)) {
+        Remove-Item -LiteralPath $runDir -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
