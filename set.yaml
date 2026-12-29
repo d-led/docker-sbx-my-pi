@@ -1,0 +1,8 @@
+# syntax=docker/sandbox-kit:3
+schemaVersion: "3"
+kind: set
+displayName: my-pi
+description: Minimal personal Docker Sandbox kit set for the Pi coding agent, based on docker.io/sbx/pi. Extensions and MCP components are added as mixins as they are split into separate repositories.
+version: "0.1.0"
+kits:
+  - ref: docker.io/sbx/pi:latest
