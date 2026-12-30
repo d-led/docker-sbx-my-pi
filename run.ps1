@@ -859,7 +859,7 @@ try {
         "PI_WEB_NO_OPEN=1",
         "PI_WEB_SKIP_VERSION_CHECK=1",
         "PI_WEB_ALLOWED_HOSTS=127.0.0.1,localhost,host.docker.internal",
-        "PI_WEB_APP_NAME=Pi Web Voice",
+        '"PI_WEB_APP_NAME=Pi Web Voice"',
         $piWebBin, "--port", "$PiWebPort", "--hostname", "0.0.0.0", "--no-open"
     ) -NoNewWindow -PassThru
     $null = $piWebProc.Handle
