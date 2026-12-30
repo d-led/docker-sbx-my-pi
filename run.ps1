@@ -1380,7 +1380,9 @@ try {
             $VoiceImage,
             "--pi-web-url", $expectedPiWebUrl,
             "--sandbox-label", $Sandbox,
-            "--speech-server-url", $expectedSpeechUrl
+            "--speech-server-url", $expectedSpeechUrl,
+            "--stt-model", $SttModel,
+            "--tts-engine", $TtsEngine
         )
         if ((Invoke-NativeQuiet -FilePath $dockerExe -Arguments $voiceRunArgs) -ne 0) {
             throw "Could not start pi-web-voice container ($VoiceImage)."
