@@ -1,6 +1,6 @@
 # Public MIT one-liner launcher for the composed my-pi bundle:
-#   * ghcr.io/zubtsov/my-pi:latest   (docker.io/sbx/pi + sbx-pi-web + host-browser kit capabilities)
-#   * host_browser_proxy.py          (visible vanilla host Chrome CDP + chrome-devtools-mcp proxy on :8765)
+#   * ghcr.io/zubtsov/my-pi:latest   (docker.io/sbx/pi + sbx-pi-web + in-sandbox chrome-devtools-mcp CDP wrapper)
+#   * Vanilla Windows Chrome         (visible host Chrome listening on CDP --remote-debugging-port=9222, no Python/Node needed on host for browsing)
 #   * zubtsov/local-speech-server    (local EN/DE/RU STT/TTS server on :7900, TinyASR auto-downloads verified DLL)
 #   * zubtsov/pi-web-voice           (Voice Dock reverse-proxy gateway on :7860 with --sandbox management)
 #
@@ -12,7 +12,7 @@ param(
     [string]$Workspace = "",
     [int]$UiPort = 7860,
     [int]$SpeechPort = 7900,
-    [int]$BrowserPort = 8765,
+    [int]$BrowserPort = 9222,
     [int]$PiWebPort = 30141,
     [string]$SttModel = "tinyasr",
     [string]$TtsEngine = "piper",
@@ -176,6 +176,35 @@ process.stdout.write(changed ? "updated\n" : "unchanged\n");
     }
 }
 
+function Find-ChromeExecutable {
+    foreach ($regPath in @(
+        "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe",
+        "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe"
+    )) {
+        try {
+            $val = (Get-ItemProperty -LiteralPath $regPath -ErrorAction Stop).'(default)'
+            if ($val -and (Test-Path -LiteralPath $val)) { return [string]$val }
+        } catch {}
+    }
+    foreach ($base in @($env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:LOCALAPPDATA)) {
+        if (-not $base) { continue }
+        $candidate = Join-Path $base "Google\Chrome\Application\chrome.exe"
+        if (Test-Path -LiteralPath $candidate) { return $candidate }
+    }
+    $cmd = Get-Command chrome.exe -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    throw "Could not find Google Chrome (chrome.exe). Install Chrome on the host first."
+}
+
+function Test-CdpEndpoint([int]$Port) {
+    try {
+        $resp = Invoke-WebRequest -UseBasicParsing -Uri "http://127.0.0.1:$Port/json/version" -TimeoutSec 1 -ErrorAction Stop
+        return ($resp.StatusCode -eq 200)
+    } catch {
+        return $false
+    }
+}
+
 function Get-HostPowerShellExe {
     $currentPath = $null
     try {
@@ -329,7 +358,7 @@ function Stop-MatchingOrphanProcesses($State) {
     $uiPort = [int]$State.uiPort
     $sandboxName = [string]$State.sandbox
     $allowedNames = @(
-        "uvx.exe", "uv.exe", "python.exe", "node.exe",
+        "uvx.exe", "uv.exe", "python.exe",
         "local-speech-server.exe", "pi-web-voice.exe"
     )
     try {
@@ -353,23 +382,12 @@ function Stop-MatchingOrphanProcesses($State) {
         $cmd = [string]$proc.CommandLine
         if (-not $cmd) { continue }
 
-        $isBrowser = ($cmd -match '(?i)host_browser_proxy\.py') -and
-                     ($cmd -match "(?i)--port\s+$browserPort(?:\s|$)")
-        if ($isBrowser -and $targetBrowserDir) {
-            $cmdBrowserDir = Get-UserDataDirFromCmdLine $cmd
-            if ($cmdBrowserDir) {
-                $isBrowser = [string]::Equals((Normalize-FsPath $cmdBrowserDir), $targetBrowserDir, [System.StringComparison]::OrdinalIgnoreCase)
-            }
-        }
-        $isDevtoolsMcp = ($name -eq "node.exe") -and
-                         ($cmd -match '(?i)chrome-devtools-mcp') -and
-                         ($targetBrowserDir -and $cmd.IndexOf($targetBrowserDir, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)
         $isSpeech = ($cmd -match '(?i)local-speech-server') -and
                     ($cmd -match "(?i)--port\s+$speechPort(?:\s|$)")
         $isGateway = ($cmd -match '(?i)pi-web-voice') -and
                      ($cmd -match "(?i)--sandbox\s+(['""]?)$([regex]::Escape($sandboxName))\1(?:\s|$)") -and
                      ($cmd -match "(?i)--port\s+$uiPort(?:\s|$)")
-        if ($isBrowser -or $isDevtoolsMcp -or $isSpeech -or $isGateway) {
+        if ($isSpeech -or $isGateway) {
             $null = $targetPids.Add($procId)
         }
     }
@@ -534,11 +552,6 @@ if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {
     winget install --id astral-sh.uv -e --accept-package-agreements --accept-source-agreements
     Refresh-SessionPath
 }
-if (-not (Get-Command npx -ErrorAction SilentlyContinue)) {
-    Write-Host "Installing Node.js LTS (OpenJS.NodeJS.LTS) via winget for chrome-devtools-mcp..."
-    winget install --id OpenJS.NodeJS.LTS -e --accept-package-agreements --accept-source-agreements
-    Refresh-SessionPath
-}
 if (-not (Get-Command sbx -ErrorAction SilentlyContinue)) {
     Write-Host "Installing Docker Sandboxes CLI (Docker.sbx) via winget..."
     winget install -h Docker.sbx --accept-package-agreements --accept-source-agreements
@@ -610,9 +623,9 @@ if ($LASTEXITCODE -ne 0) {
     }
 }
 
-$uvExe = (Get-Command uv).Source
 $uvxExe = (Get-Command uvx).Source
 $sbxExe = (Get-Command sbx).Source
+$chromeExe = Find-ChromeExecutable
 
 $browserDataDir = (Join-Path $targetWs ".host-browser").TrimEnd('\', '/')
 $runId = [guid]::NewGuid().ToString("N")
@@ -622,15 +635,6 @@ $cleanupScript = Join-Path $runDir "cleanup.ps1"
 $stateFile = Join-Path $runDir "state.json"
 $doneFile = Join-Path $runDir "done"
 [System.IO.File]::WriteAllText($cleanupScript, (Get-CleanupScriptText), [System.Text.Encoding]::UTF8)
-
-$localProxyScript = if ($PSScriptRoot) { Join-Path $PSScriptRoot "host_browser_proxy.py" } else { "" }
-if ($localProxyScript -and (Test-Path -LiteralPath $localProxyScript)) {
-    $browserProxyScript = $localProxyScript
-} else {
-    $browserProxyScript = Join-Path $runDir "host_browser_proxy.py"
-    Write-Host "Fetching host_browser_proxy.py..."
-    Invoke-WebRequest -UseBasicParsing -Uri "https://raw.githubusercontent.com/zubtsov/docker-sbx-my-pi/main/host_browser_proxy.py" -OutFile $browserProxyScript
-}
 
 $sessionState = [ordered]@{
     runId          = $runId
@@ -679,19 +683,32 @@ try {
     Write-Host "Ensuring default EN/DE/RU Piper voices..."
     & $uvxExe --python 3.14 --from $speechServerSpec local-speech-download-voices
 
-    # Launch host_browser_proxy.py (vanilla Chrome CDP + chrome-devtools-mcp), local-speech-server, and pi-web-voice (--sandbox manages pi-web & port publishing).
+    # Launch vanilla Windows Chrome (CDP-only, no Python/Node host bridge needed), local-speech-server, and pi-web-voice.
     $sessionState.startedAtUtc = [DateTimeOffset]::UtcNow.ToString("o")
     Save-SessionState -StateFile $stateFile -State $sessionState
 
-    Write-Host "Starting host browser proxy (chrome-devtools-mcp + vanilla Chrome) on http://127.0.0.1:$BrowserPort/mcp (state: $browserDataDir) ..."
-    $browserProc = Start-Process -FilePath $uvExe -ArgumentList @(
-        "run", "--python", "3.14", "--script", "`"$browserProxyScript`"",
-        "--port", "$BrowserPort", "--user-data-dir", "`"$browserDataDir`""
-    ) -NoNewWindow -PassThru
-    $null = $browserProc.Handle
-    $children += $browserProc
-    $sessionState.childPids = @($children | ForEach-Object { [int]$_.Id })
-    Save-SessionState -StateFile $stateFile -State $sessionState
+    if (-not (Test-CdpEndpoint -Port $BrowserPort)) {
+        New-Item -ItemType Directory -Path $browserDataDir -Force | Out-Null
+        foreach ($lockName in @("DevToolsActivePort", "SingletonLock", "SingletonCookie", "SingletonSocket", "lockfile")) {
+            $lockPath = Join-Path $browserDataDir $lockName
+            if (Test-Path -LiteralPath $lockPath) {
+                Remove-Item -LiteralPath $lockPath -Force -ErrorAction SilentlyContinue
+            }
+        }
+        Write-Host "Starting vanilla host Chrome with CDP on http://127.0.0.1:$BrowserPort (state: $browserDataDir) ..."
+        $null = Start-Process -FilePath $chromeExe -ArgumentList @(
+            "--user-data-dir=`"$browserDataDir`"",
+            "--remote-debugging-port=$BrowserPort",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-search-engine-choice-screen",
+            "--disable-background-mode",
+            "--start-maximized",
+            "about:blank"
+        ) -PassThru
+    } else {
+        Write-Host "Host Chrome CDP already listening on http://127.0.0.1:$BrowserPort."
+    }
 
     Write-Host "Starting local-speech-server on http://127.0.0.1:$SpeechPort (STT=$SttModel, TTS=$TtsEngine)..."
     $speechProc = Start-Process -FilePath $uvxExe -ArgumentList @(

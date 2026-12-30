@@ -8,15 +8,14 @@ Personal Docker Sandbox Kit (v3 `kind: set`) for the **Pi coding agent**, publis
 |---|---|---|
 | `docker.io/sbx/pi:latest` | Official Pi workload (Debian 13 / trixie, Node 24, `pi`, `git`, `curl`, `jq`, `rg`, `fd`, `docker` CLI, clipboard bridge) | Docker Hub `sbx/pi` |
 | `ghcr.io/zubtsov/sbx-pi-web:latest` | Pre-installs `@agegr/pi-web` (`/usr/local/bin/pi-web`) so Pi Web launches immediately on boot | [`zubtsov/docker-sbx-pi-web`](https://github.com/zubtsov/docker-sbx-pi-web) |
-| Built-in `host-browser` capabilities (`set.yaml`) | Registers `host-browser` MCP (`http://host.docker.internal:<port>/mcp`), network policy, and CAPTCHA/cookie browsing rules directly in this kit | [`set.yaml`](set.yaml) + [`host_browser_proxy.py`](host_browser_proxy.py) |
+| Built-in `host-browser` capabilities (`set.yaml`) | Installs [`host-browser-cdp-mcp.mjs`](host-browser-cdp-mcp.mjs) inside the sandbox, registers stdio `host-browser` MCP (`chrome-devtools-mcp` + per-origin click pacing + CDP shim), allows `host.docker.internal:<port>`, and adds CAPTCHA/cookie rules | [`set.yaml`](set.yaml) + [`host-browser-cdp-mcp.mjs`](host-browser-cdp-mcp.mjs) |
 
-### Host services
+### Host side (Chrome only for browsing — no Python, `uv`, or Node.js required!)
 
-To get full voice + visible vanilla Chrome parity on the host alongside this sandbox kit:
-
-- **Host Browser CDP Proxy (built into this repo):** [`host_browser_proxy.py`](host_browser_proxy.py) on `127.0.0.1:8765/mcp` — launches visible vanilla Windows Chrome with a persistent `--user-data-dir` and `--remote-debugging-port` (no Selenium, no WebDriver BiDi, no `--enable-automation`), attaches official [`chrome-devtools-mcp`](https://github.com/ChromeDevTools/chrome-devtools-mcp), and enforces configurable per-origin random click/navigation delays (default `1.0`–`2.0`s).
-- **Local EN/DE/RU Speech Server:** [`zubtsov/local-speech-server`](https://github.com/zubtsov/local-speech-server) (`local-speech-server` on `127.0.0.1:7900`, using `tinyasr.dll` published by [`zubtsov/tinyasr`](https://github.com/zubtsov/tinyasr))
-- **Pi Web Voice Gateway & Extension:** [`zubtsov/pi-web-voice`](https://github.com/zubtsov/pi-web-voice) (`pi-web-voice` on `127.0.0.1:7860`)
+- **Host Browser:** Plain vanilla Windows Chrome launched with `--user-data-dir=<custom_dir> --remote-debugging-port=9222` (no Selenium, no WebDriver BiDi, no `--enable-automation`, and **no Python/`uv`/Node.js process on the host**). All MCP logic (`chrome-devtools-mcp`, CDP Host-header shim, and per-origin random click/navigation delays) runs inside the sandbox on Node 24.
+- **Optional voice host services** (started by [`run.ps1`](run.ps1)):
+  - **Local EN/DE/RU Speech Server:** [`zubtsov/local-speech-server`](https://github.com/zubtsov/local-speech-server) (`127.0.0.1:7900`, using `tinyasr.dll` from [`zubtsov/tinyasr`](https://github.com/zubtsov/tinyasr))
+  - **Pi Web Voice Gateway & Extension:** [`zubtsov/pi-web-voice`](https://github.com/zubtsov/pi-web-voice) (`127.0.0.1:7860`)
 
 ## Related repositories
 
@@ -24,7 +23,7 @@ Modular repositories involved in this stack:
 
 | Component | Repository | License | Artifact / Purpose |
 |---|---|---|---|
-| **Pi Sandbox Kit (`set`) & Browser Proxy** | [`zubtsov/docker-sbx-my-pi`](https://github.com/zubtsov/docker-sbx-my-pi) | MIT | `ghcr.io/zubtsov/my-pi:latest`, one-liner [`run.ps1`](run.ps1), and [`host_browser_proxy.py`](host_browser_proxy.py) (vanilla host Chrome CDP + `chrome-devtools-mcp` on `:8765`) |
+| **Pi Sandbox Kit (`set`) & Browser CDP MCP** | [`zubtsov/docker-sbx-my-pi`](https://github.com/zubtsov/docker-sbx-my-pi) | MIT | `ghcr.io/zubtsov/my-pi:latest`, one-liner [`run.ps1`](run.ps1), and in-sandbox [`host-browser-cdp-mcp.mjs`](host-browser-cdp-mcp.mjs) |
 | **Pi Web Mixin** | [`zubtsov/docker-sbx-pi-web`](https://github.com/zubtsov/docker-sbx-pi-web) | MIT | `ghcr.io/zubtsov/sbx-pi-web:latest` (pre-baked `@agegr/pi-web`) |
 | **Local Speech Server** | [`zubtsov/local-speech-server`](https://github.com/zubtsov/local-speech-server) | MIT | EN/DE/RU STT (`tinyasr`, `faster-whisper`) & TTS (`piper`, `kartoffel-nano`) (`:7900`) |
 | **Pi Web Voice Gateway** | [`zubtsov/pi-web-voice`](https://github.com/zubtsov/pi-web-voice) | MIT | Voice Dock reverse-proxy gateway (`:7860`), `--sandbox` bridge & Docker `sbx login` UI |
@@ -48,12 +47,12 @@ C4Context
 
     Person(developer, "Developer", "Builds and runs Pi on Windows")
 
-    System_Ext(github, "GitHub", "Public MIT repos, run.ps1, host_browser_proxy.py, uvx sources and TinyASR binaries")
+    System_Ext(github, "GitHub", "Public MIT repos, run.ps1, uvx sources and TinyASR binaries")
     System_Ext(sbx, "Docker Sandboxes (sbx)", "Kit pulls, sandbox lifecycle, secrets, policy and ports")
 
-    System_Ext(chrome, "Windows Chrome", "Visible vanilla host Chrome driven via CDP")
+    System_Ext(chrome, "Windows Chrome", "Visible vanilla host Chrome with --remote-debugging-port=9222")
 
-    System(myPi, "my-pi Stack", "Composed kit set, launcher and host services")
+    System(myPi, "my-pi Stack", "Composed kit set, launcher and optional voice services")
 
     System_Ext(registries, "OCI Registries", "Docker Hub and GHCR kit images")
 
@@ -65,7 +64,7 @@ C4Context
     Rel(myPi, sbx, "Creates / configures sandbox")
     Rel(sbx, registries, "Pulls images", "HTTPS")
     Rel(myPi, github, "Fetches launcher and services", "HTTPS")
-    Rel(myPi, chrome, "Browser CDP", "CDP / MCP :8765")
+    Rel(myPi, chrome, "Direct CDP", "TCP/WS :9222")
     Rel(myPi, workspace, "Mounts workspace", "Bind mount")
     Rel(myPi, llm, "Model requests", "HTTPS")
 
@@ -85,10 +84,10 @@ C4Container
     title Level 2 — Containers: my-pi Stack
 
     System_Boundary(stack, "my-pi Stack") {
-        Container(browserProxy, "host_browser_proxy.py", "Python (uv) + chrome-devtools-mcp", "Streamable HTTP MCP proxy on :8765 with per-origin click delays; launches vanilla Windows Chrome with custom --user-data-dir over CDP")
-        Container(sandbox, "Pi Sandbox Container", "Docker Sandbox / OCI kit set", "Debian 13, Node 24, Pi agent, Pi Web and host-browser MCP configuration")
+        Container(chrome, "Vanilla Windows Chrome", "chrome.exe", "Visible host Chrome with custom --user-data-dir and --remote-debugging-port=9222 (no Python/Node host bridge)")
+        Container(sandbox, "Pi Sandbox Container", "Docker Sandbox / OCI kit set", "Debian 13, Node 24, Pi agent, Pi Web and in-sandbox host-browser-cdp-mcp.mjs + chrome-devtools-mcp")
         Container(gateway, "pi-web-voice Voice Gateway", "Python via uvx", "Voice Dock reverse proxy and sandbox bridge on host port 7860; browser opens Pi Web UI through it")
-        Container(launcher, "run.ps1 Launcher", "PowerShell", "Bootstraps uv, Node.js and sbx, resolves provider, creates sandbox and supervises host services and cleanup watchdog")
+        Container(launcher, "run.ps1 Launcher", "PowerShell", "Bootstraps uv and sbx, starts vanilla Chrome + voice services, creates sandbox and cleanup watchdog")
         Container(speech, "local-speech-server", "Python via uvx", "Local EN/DE/RU STT and TTS on port 7900")
     }
 
@@ -98,17 +97,18 @@ C4Container
     Person(developer, "Developer", "Windows user of Pi")
 
     Rel(developer, launcher, "Runs one-liner", "PowerShell")
-    Rel(launcher, gateway, "Starts services")
+    Rel(launcher, chrome, "Starts Chrome", "--remote-debugging-port=9222")
+    Rel(launcher, gateway, "Starts voice UI")
     Rel(launcher, sbx, "Creates / runs")
     Rel(sbx, sandbox, "Runs sandbox")
     Rel(gateway, sandbox, "Proxies UI", "port 30141")
     Rel(gateway, speech, "STT / TTS", "HTTP :7900")
-    Rel(sandbox, browserProxy, "MCP calls", "HTTP :8765")
+    Rel(sandbox, chrome, "Direct CDP", "host.docker.internal:9222")
     Rel(sandbox, workspace, "Reads/writes files", "Bind mount")
     Rel(sandbox, llm, "LLM calls", "HTTPS")
 
     UpdateRelStyle(developer, launcher, $offsetX="8", $offsetY="-35")
-    UpdateRelStyle(sandbox, browserProxy, $offsetX="-38", $offsetY="-8")
+    UpdateRelStyle(sandbox, chrome, $offsetX="-38", $offsetY="-8")
     UpdateRelStyle(gateway, sandbox, $offsetX="-36", $offsetY="-8")
     UpdateRelStyle(launcher, gateway, $offsetX="-43", $offsetY="-8")
     UpdateRelStyle(launcher, sbx, $offsetX="8", $offsetY="-15")
@@ -127,55 +127,69 @@ C4Component
     title Level 3 — Components: Pi Sandbox Container (ghcr.io/zubtsov/my-pi:latest)
 
     Container_Ext(gateway, "pi-web-voice Voice Gateway", "Host process :7860", "Reverse proxy and Voice Dock")
-    Container_Ext(hostBrowserProxy, "host_browser_proxy.py + chrome-devtools-mcp", "Host MCP proxy :8765", "Drives visible vanilla Windows Chrome over CDP with click pacing")
+    Container_Ext(hostChrome, "Vanilla Windows Chrome", "Host chrome.exe :9222", "Visible host browser with custom --user-data-dir")
 
     Container_Boundary(piSandbox, "Pi Sandbox Container") {
         Component(piWeb, "Pi Web", "@agegr/pi-web by sbx-pi-web mixin", "Serves browser UI/API on sandbox port 30141 and starts sessions")
         Component(piAgent, "Pi Coding Agent", "Node.js / Pi CLI", "Runs model calls (Anthropic/Meta), shell tools and workspace edits; reads provider config")
-        Component(hostBrowserIntegration, "host-browser MCP Integration", "set.yaml capabilities + MCP client", "Registers MCP endpoint, policy and CAPTCHA/cookie rules; exposes Chrome DevTools MCP tools")
+        Component(hostBrowserMcp, "host-browser-cdp-mcp.mjs + chrome-devtools-mcp", "Node 24 stdio MCP server", "Local CDP Host-header shim, per-origin random click/navigation delays (1-2s), and official Chrome DevTools MCP")
         Component(clipboardBridge, "Clipboard Bridge", "sbx/pi workload utility", "Bridges clipboard between host and sandbox")
     }
 
     Rel(gateway, piWeb, "Reverse proxies UI and API", "published port 30141")
     Rel(piWeb, piAgent, "Starts sessions")
-    Rel(piAgent, hostBrowserIntegration, "Uses MCP tools")
-    Rel(hostBrowserIntegration, hostBrowserProxy, "MCP requests", "host.docker.internal:8765/mcp")
+    Rel(piAgent, hostBrowserMcp, "MCP calls", "stdio")
+    Rel(hostBrowserMcp, hostChrome, "Direct CDP HTTP + WebSocket", "host.docker.internal:9222")
     Rel(piAgent, clipboardBridge, "Shares clipboard")
 
     UpdateRelStyle(gateway, piWeb, $offsetY="-40")
-    UpdateRelStyle(hostBrowserIntegration, hostBrowserProxy, $offsetX="-60", $offsetY="-40")
+    UpdateRelStyle(hostBrowserMcp, hostChrome, $offsetX="-60", $offsetY="-40")
     UpdateRelStyle(piWeb, piAgent, $offsetX="-42", $offsetY="-16")
-    UpdateRelStyle(piAgent, hostBrowserIntegration, $offsetX="-43", $offsetY="-16")
+    UpdateRelStyle(piAgent, hostBrowserMcp, $offsetX="-43", $offsetY="-16")
 
     UpdateLayoutConfig($c4ShapeInRow="3", $c4BoundaryInRow="1")
 ```
 
-## Quick start (One-liner)
+## Quick start
 
-Run the full public MIT stack (`ghcr.io/zubtsov/my-pi:latest` + `host_browser_proxy.py` + `local-speech-server` + `pi-web-voice`) on Windows PowerShell with no git clone required:
+### Option 1: Browser-only (Chrome on host + `sbx` — ZERO Python / `uv` / Node.js on host!)
+
+1. Start vanilla Chrome on your host with a custom state folder and CDP port:
+   ```powershell
+   & "C:\Program Files\Google\Chrome\Application\chrome.exe" `
+     --user-data-dir="$PWD\.host-browser" `
+     --remote-debugging-port=9222 `
+     --no-first-run --no-default-browser-check
+   ```
+2. Allow `ghcr.io/zubtsov/` kits once and run the sandbox:
+   ```bash
+   sbx settings set kit.allowedSources '["docker.io/","dhi.io/","ghcr.io/zubtsov/"]'
+   sbx run ghcr.io/zubtsov/my-pi:latest .
+   ```
+
+### Option 2: Full stack with Voice UI one-liner (`run.ps1`)
+
+Run the full public MIT stack (`ghcr.io/zubtsov/my-pi:latest` + vanilla host Chrome + `local-speech-server` + `pi-web-voice`) on Windows PowerShell with no git clone required:
 
 ```powershell
 irm https://raw.githubusercontent.com/zubtsov/docker-sbx-my-pi/main/run.ps1 | iex
 ```
 
-Pressing `Ctrl+C` or closing the PowerShell window automatically stops the sandbox (`sbx stop`), unpublishes its `pi-web` port mappings, and stops all host-side services (`host_browser_proxy.py`, its `chrome-devtools-mcp` bridge and Chrome profile window, `local-speech-server`, and `pi-web-voice`) until the next run. Sandbox state is preserved and restarts automatically on the next launch.
+Pressing `Ctrl+C` or closing the PowerShell window automatically stops the sandbox (`sbx stop`), unpublishes its `pi-web` port mappings, and stops the profile's Chrome window and voice services until the next run. Sandbox and Chrome profile state (`<workspace>\.host-browser`) are preserved and restart automatically on the next launch.
 
-### Host Browser Proxy configuration
+### Kit arguments (`set.yaml`)
 
-[`host_browser_proxy.py`](host_browser_proxy.py) runs standalone with `uv run --script host_browser_proxy.py` and supports:
-
-| Flag | Env var | Default |
+| Kit arg | Default | Description |
 |---|---|---|
-| `--host` | — | `127.0.0.1` (loopback only) |
-| `--port` | `HOST_BROWSER_PORT` | `8765` |
-| `--cdp-port` | `HOST_BROWSER_CDP_PORT` | `0` (auto-pick free loopback port) |
-| `--user-data-dir` | `HOST_BROWSER_USER_DATA_DIR` | `~/.host-browser-mcp/browser` (`run.ps1` uses `<workspace>\.host-browser`) |
-| `--chrome-path` | — | Auto-detected system Chrome |
-| `--click-delay-min` | `HOST_BROWSER_CLICK_DELAY_MIN` | `1.0` |
-| `--click-delay-max` | `HOST_BROWSER_CLICK_DELAY_MAX` | `2.0` |
-| `--stdio` | — | off (Streamable HTTP `/mcp`) |
+| `host_browser_port` | `9222` | Host TCP port where vanilla Chrome listens (`--remote-debugging-port`) |
+| `click_delay_min` | `1.0` | Minimum random pause (seconds) between consecutive clicks/navigations on the same website origin |
+| `click_delay_max` | `2.0` | Maximum random pause (seconds) between consecutive clicks/navigations on the same website origin |
 
-`--click-delay-min` / `--click-delay-max` control the random pause (in seconds) between consecutive clicks and navigations (`click`, `navigate_page`, `new_page`) on the same website origin (`scheme://host[:port]`, shared across tabs; falling back to `pageId`). Set both to `0` to disable.
+Override when running multiple isolated instances:
+
+```bash
+sbx create --name my-pi-2 --kit-arg host_browser_port=9223 ghcr.io/zubtsov/my-pi:latest /path/to/workspace
+```
 
 ### Using Meta Model API (`muse-ember-1.1`) instead of Anthropic
 
@@ -187,28 +201,7 @@ Store your Meta API token once in `sbx` (avoid pasting raw keys into shell histo
 
 `run.ps1` detects `META_API_KEY` (or `MODEL_API_KEY`) targeting `api.meta.ai`, skips the interactive `sbx create` Anthropic prompt (`--no-input`), and configures Pi's `~/.pi/agent/settings.json` (plus `~/.pi/agent/models.json` when using `MODEL_API_KEY`) to default to `meta/muse-ember-1.1`. You can also pass `-Provider meta -Model muse-ember-1.1` (and `-MetaApiKeyEnv MODEL_API_KEY`) when running `run.ps1` directly.
 
-## Usage
-
-Allow kits from `ghcr.io/zubtsov/` once in `sbx`:
-
-```bash
-sbx settings set kit.allowedSources '["docker.io/","dhi.io/","ghcr.io/zubtsov/"]'
-```
-
-Run or create a sandbox from the published kit set:
-
-```bash
-sbx run ghcr.io/zubtsov/my-pi:latest .
-sbx create --name my-pi ghcr.io/zubtsov/my-pi:latest /path/to/workspace
-```
-
-Override the host browser MCP port when running multiple isolated instances:
-
-```bash
-sbx create --name my-pi-2 --kit-arg host_browser_port=8766 ghcr.io/zubtsov/my-pi:latest /path/to/workspace
-```
-
-Or validate/build locally from a checkout:
+## Local development
 
 ```bash
 sbx kit validate .

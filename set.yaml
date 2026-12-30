@@ -2,37 +2,524 @@
 schemaVersion: "3"
 kind: set
 displayName: my-pi
-description: Personal Docker Sandbox kit set for the Pi coding agent, composing docker.io/sbx/pi with pre-installed @agegr/pi-web and built-in host CDP Chrome (chrome-devtools-mcp) integration.
-version: "0.3.0"
+description: Personal Docker Sandbox kit set for the Pi coding agent, composing docker.io/sbx/pi with pre-installed @agegr/pi-web and built-in in-sandbox chrome-devtools-mcp connecting directly to host vanilla Chrome CDP.
+version: "0.4.0"
 args:
   host_browser_port:
-    default: "8765"
-    description: Host TCP port where host_browser_proxy.py serves /mcp.
+    default: "9222"
+    description: Host TCP port where vanilla Chrome listens for CDP (--remote-debugging-port).
+  click_delay_min:
+    default: "1.0"
+    description: Minimum random pause in seconds between consecutive clicks/navigations on the same website origin.
+  click_delay_max:
+    default: "2.0"
+    description: Maximum random pause in seconds between consecutive clicks/navigations on the same website origin.
 kits:
   - ref: docker.io/sbx/pi:latest
   - ref: ghcr.io/zubtsov/sbx-pi-web:latest
 capabilities:
   - type: com.docker.sandbox/network-policy@1
-    description: Allow reaching the host-browser MCP proxy on the host machine (sbx normalizes host.docker.internal:<port> to localhost:<port> during policy checks).
+    description: Allow reaching host Chrome CDP (--remote-debugging-port) and npm registry for npx chrome-devtools-mcp (sbx normalizes host.docker.internal:<port> to localhost:<port> during policy checks).
     config:
       runtime:
         allow:
           - host.docker.internal
           - "localhost:${{ kit.args.host_browser_port }}"
+          - registry.npmjs.org
 
   - type: com.docker.sandbox/agent-context@2
-    description: Instruct the agent to browse via host-browser MCP (host CDP Chrome) and ask a human for CAPTCHAs/logins.
+    description: Instruct the agent to browse via host-browser MCP (host vanilla Chrome CDP) and ask a human for CAPTCHAs/logins.
     config:
       content: |
-        For any web browsing or web research, use the `host-browser` MCP tools (official `chrome-devtools-mcp` driving a visible vanilla Chrome window on the host with persistent state and per-origin click pacing) by default, and especially when direct HTTP calls fail, are blocked, return JavaScript-only content, or need login/CAPTCHA help. Never launch a browser inside the sandbox.
+        For any web browsing or web research, use the `host-browser` MCP tools (official `chrome-devtools-mcp` running inside the sandbox and driving a visible vanilla Chrome window on the host over CDP with persistent state and per-origin click pacing) by default, and especially when direct HTTP calls fail, are blocked, return JavaScript-only content, or need login/CAPTCHA help. Never launch a browser inside the sandbox.
         When a CAPTCHA, Cloudflare, DataDome, or other bot-verification challenge appears, never click it yourself: ask a human to complete verification in the visible host Chrome window, do not close that tab, and continue other work in separate tabs if needed. Once the human confirms verification is complete (or `wait_for` / `take_snapshot` confirms the challenge cleared), resume where you left off.
         Dismiss cookie pop-ups by rejecting all cookies, or selecting essential/required only. Accept all cookies only as a last resort to continue browsing. Whenever you see a cookies pop-up reject it, because it prevents making clean screenshots.
 
   - type: com.docker.sandbox/lifecycle@1
-    description: Register host-browser in Pi's ~/.pi/agent/mcp.json on sandbox creation.
+    description: Install host-browser-cdp-mcp.mjs and register stdio host-browser MCP server in Pi's ~/.pi/agent/mcp.json on sandbox creation.
     config:
       install:
-        - description: Register host-browser MCP server for Pi
+        - description: Install in-sandbox CDP shim and click-delay MCP wrapper
+          command:
+            - sh
+            - -c
+            - |
+              mkdir -p /home/agent/.local/bin
+              cat <<'HOST_BROWSER_CDP_MCP_EOF' > /home/agent/.local/bin/host-browser-cdp-mcp.mjs
+              #!/usr/bin/env node
+              import { spawn } from "node:child_process";
+              import http from "node:http";
+              import net from "node:net";
+              import readline from "node:readline";
+
+              const CLICK_TOOLS = new Set(["click", "click_at"]);
+              const NAV_TOOLS = new Set(["navigate_page", "new_page"]);
+              const RATE_LIMITED_TOOLS = new Set([...CLICK_TOOLS, ...NAV_TOOLS]);
+              const PAGE_LINE_RE = /^\s*(\d+):\s+(\S+?)(\s+\[selected\])?\s*$/;
+
+              function parseArgs(argv) {
+                const cfg = {
+                  hostCdpHost: process.env.HOST_BROWSER_CDP_HOST || "host.docker.internal",
+                  hostCdpPort: Number(process.env.HOST_BROWSER_CDP_PORT || process.env.HOST_BROWSER_PORT || 9222),
+                  clickDelayMin: Number(process.env.HOST_BROWSER_CLICK_DELAY_MIN ?? 1.0),
+                  clickDelayMax: Number(process.env.HOST_BROWSER_CLICK_DELAY_MAX ?? 2.0),
+                  packageSpec: process.env.CHROME_DEVTOOLS_MCP_PACKAGE || "chrome-devtools-mcp@latest",
+                };
+                for (let i = 0; i < argv.length; i++) {
+                  const a = argv[i];
+                  const next = () => {
+                    if (i + 1 >= argv.length) throw new Error(`Missing value for ${a}`);
+                    return argv[++i];
+                  };
+                  if (a === "--host-cdp-host") cfg.hostCdpHost = next();
+                  else if (a === "--host-cdp-port") cfg.hostCdpPort = Number(next());
+                  else if (a === "--click-delay-min") cfg.clickDelayMin = Number(next());
+                  else if (a === "--click-delay-max") cfg.clickDelayMax = Number(next());
+                  else if (a === "--package") cfg.packageSpec = next();
+                }
+                if (!Number.isInteger(cfg.hostCdpPort) || cfg.hostCdpPort < 1 || cfg.hostCdpPort > 65535) {
+                  throw new Error(`Invalid --host-cdp-port: ${cfg.hostCdpPort}`);
+                }
+                if (!Number.isFinite(cfg.clickDelayMin) || cfg.clickDelayMin < 0) {
+                  throw new Error(`Invalid --click-delay-min: ${cfg.clickDelayMin}`);
+                }
+                if (!Number.isFinite(cfg.clickDelayMax) || cfg.clickDelayMax < cfg.clickDelayMin) {
+                  throw new Error(`Invalid --click-delay-max: ${cfg.clickDelayMax}`);
+                }
+                return cfg;
+              }
+
+              function siteKeyFromUrl(rawUrl, pageId = null) {
+                const s = String(rawUrl || "").trim();
+                if (s) {
+                  try {
+                    const u = new URL(s);
+                    if ((u.protocol === "http:" || u.protocol === "https:") && u.hostname) {
+                      return u.origin.toLowerCase();
+                    }
+                  } catch {}
+                }
+                return pageId != null ? `page:${pageId}` : null;
+              }
+
+              function sleep(ms) {
+                return new Promise((resolve) => setTimeout(resolve, ms));
+              }
+
+              function decodeChunked(buf) {
+                const parts = [];
+                let offset = 0;
+                while (offset < buf.length) {
+                  const crlf = buf.indexOf("\r\n", offset);
+                  if (crlf === -1) break;
+                  const sizeHex = buf.subarray(offset, crlf).toString("ascii").split(";")[0].trim();
+                  const size = parseInt(sizeHex, 16);
+                  if (!Number.isFinite(size) || size <= 0) break;
+                  const start = crlf + 2;
+                  parts.push(buf.subarray(start, start + size));
+                  offset = start + size + 2;
+                }
+                return Buffer.concat(parts);
+              }
+
+              function rawHttpForward(host, port, method, path, extraHeaders = {}) {
+                return new Promise((resolve, reject) => {
+                  const sock = net.connect({ host, port });
+                  const headerLines = [
+                    `${method} ${path} HTTP/1.1`,
+                    `Host: 127.0.0.1:${port}`,
+                    `Connection: close`,
+                  ];
+                  for (const [k, v] of Object.entries(extraHeaders)) {
+                    const lk = k.toLowerCase();
+                    if (lk === "host" || lk === "connection" || lk === "accept-encoding") continue;
+                    if (v !== undefined) headerLines.push(`${k}: ${Array.isArray(v) ? v.join(", ") : v}`);
+                  }
+                  const reqBuf = Buffer.from(headerLines.join("\r\n") + "\r\n\r\n", "utf8");
+                  let raw = Buffer.alloc(0);
+                  let settled = false;
+
+                  const finish = (headText, bodyBuf) => {
+                    if (settled) return;
+                    settled = true;
+                    sock.destroy();
+                    const lines = headText.split("\r\n");
+                    const statusMatch = /^HTTP\/\d+\.\d+\s+(\d+)/.exec(lines[0] || "");
+                    const statusCode = statusMatch ? Number(statusMatch[1]) : 502;
+                    const headers = {};
+                    for (const line of lines.slice(1)) {
+                      const idx = line.indexOf(":");
+                      if (idx > 0) {
+                        headers[line.slice(0, idx).trim().toLowerCase()] = line.slice(idx + 1).trim();
+                      }
+                    }
+                    let body = bodyBuf;
+                    if ((headers["transfer-encoding"] || "").toLowerCase().includes("chunked")) {
+                      body = decodeChunked(body);
+                      delete headers["transfer-encoding"];
+                    }
+                    resolve({ statusCode, headers, body });
+                  };
+
+                  const tryComplete = (eof) => {
+                    const sep = raw.indexOf("\r\n\r\n");
+                    if (sep === -1) {
+                      if (eof && !settled) {
+                        settled = true;
+                        reject(new Error("Invalid HTTP response from host Chrome CDP"));
+                      }
+                      return;
+                    }
+                    const headText = raw.subarray(0, sep).toString("utf8");
+                    const bodyBuf = raw.subarray(sep + 4);
+                    const clMatch = /^content-length:\s*(\d+)/im.exec(headText);
+                    if (clMatch) {
+                      const expected = Number(clMatch[1]);
+                      if (bodyBuf.length >= expected) {
+                        finish(headText, bodyBuf.subarray(0, expected));
+                        return;
+                      }
+                    } else if (/^transfer-encoding:\s*.*chunked/im.test(headText)) {
+                      if (bodyBuf.includes("\r\n0\r\n\r\n") || bodyBuf.subarray(0, 5).toString("ascii") === "0\r\n\r\n") {
+                        finish(headText, bodyBuf);
+                        return;
+                      }
+                    }
+                    if (eof) {
+                      finish(headText, bodyBuf);
+                    }
+                  };
+
+                  sock.setTimeout(15000);
+                  sock.on("connect", () => sock.write(reqBuf));
+                  sock.on("data", (c) => {
+                    raw = Buffer.concat([raw, c]);
+                    tryComplete(false);
+                  });
+                  sock.on("timeout", () => {
+                    if (!settled) {
+                      settled = true;
+                      sock.destroy();
+                      reject(new Error(`CDP HTTP timeout connecting to ${host}:${port}${path}`));
+                    }
+                  });
+                  sock.on("error", (err) => {
+                    if (!settled) {
+                      settled = true;
+                      reject(err);
+                    }
+                  });
+                  sock.on("end", () => tryComplete(true));
+                });
+              }
+
+              function startCdpShim(hostCdpHost, hostCdpPort) {
+                return new Promise((resolve, reject) => {
+                  const server = http.createServer(async (req, res) => {
+                    try {
+                      const upstream = await rawHttpForward(
+                        hostCdpHost,
+                        hostCdpPort,
+                        req.method || "GET",
+                        req.url || "/",
+                        req.headers
+                      );
+                      const addr = server.address();
+                      const localPort = typeof addr === "object" && addr ? addr.port : 0;
+                      let outBody = upstream.body;
+                      const ct = (upstream.headers["content-type"] || "").toLowerCase();
+                      if (ct.includes("json") || (req.url || "").startsWith("/json")) {
+                        const text = upstream.body
+                          .toString("utf8")
+                          .replaceAll(`ws://127.0.0.1:${hostCdpPort}/`, `ws://127.0.0.1:${localPort}/`)
+                          .replaceAll(`ws://localhost:${hostCdpPort}/`, `ws://127.0.0.1:${localPort}/`)
+                          .replaceAll(`127.0.0.1:${hostCdpPort}`, `127.0.0.1:${localPort}`);
+                        outBody = Buffer.from(text, "utf8");
+                      }
+                      const outHeaders = { ...upstream.headers, "content-length": String(outBody.length) };
+                      delete outHeaders["transfer-encoding"];
+                      delete outHeaders["connection"];
+                      res.writeHead(upstream.statusCode, outHeaders);
+                      res.end(outBody);
+                    } catch (err) {
+                      const msg = JSON.stringify({
+                        error: `Cannot reach host Chrome CDP at ${hostCdpHost}:${hostCdpPort}: ${err.message}. Ensure Chrome is running on the host with --remote-debugging-port=${hostCdpPort}.`,
+                      });
+                      res.writeHead(502, {
+                        "content-type": "application/json",
+                        "content-length": String(Buffer.byteLength(msg)),
+                      });
+                      res.end(msg);
+                    }
+                  });
+
+                  server.on("upgrade", (req, clientSocket, head) => {
+                    const upstream = net.connect({ host: hostCdpHost, port: hostCdpPort }, () => {
+                      const lines = [`GET ${req.url || "/"} HTTP/1.1`, `Host: 127.0.0.1:${hostCdpPort}`];
+                      for (let i = 0; i < req.rawHeaders.length; i += 2) {
+                        const k = req.rawHeaders[i];
+                        const v = req.rawHeaders[i + 1];
+                        if (k.toLowerCase() === "host") continue;
+                        lines.push(`${k}: ${v}`);
+                      }
+                      upstream.write(lines.join("\r\n") + "\r\n\r\n");
+                      if (head && head.length > 0) upstream.write(head);
+                      upstream.pipe(clientSocket);
+                      clientSocket.pipe(upstream);
+                    });
+                    const cleanup = () => {
+                      upstream.destroy();
+                      clientSocket.destroy();
+                    };
+                    upstream.on("error", cleanup);
+                    clientSocket.on("error", cleanup);
+                  });
+
+                  server.on("error", reject);
+                  server.listen(0, "127.0.0.1", () => {
+                    const addr = server.address();
+                    resolve({ server, localPort: addr.port });
+                  });
+                });
+              }
+
+              class ClickPacer {
+                constructor(minSeconds, maxSeconds) {
+                  this.minMs = minSeconds * 1000;
+                  this.maxMs = maxSeconds * 1000;
+                  this.pageOrigins = new Map();
+                  this.selectedPageId = null;
+                  this.lastActionAt = new Map();
+                }
+
+                extractPageId(args) {
+                  if (args && args.pageId != null) {
+                    const n = Number(args.pageId);
+                    if (Number.isFinite(n)) return n;
+                  }
+                  return this.selectedPageId;
+                }
+
+                shouldRateLimit(name, args) {
+                  if (this.maxMs <= 0) return false;
+                  if (CLICK_TOOLS.has(name)) return true;
+                  if (name === "new_page") {
+                    const u = typeof args?.url === "string" ? args.url.trim() : "";
+                    return Boolean(u) && u !== "about:blank";
+                  }
+                  if (name === "navigate_page") {
+                    const t = String(args?.type || "").trim().toLowerCase();
+                    return t !== "back" && t !== "forward";
+                  }
+                  return false;
+                }
+
+                resolveSiteKey(args) {
+                  const pid = this.extractPageId(args);
+                  if (typeof args?.url === "string" && args.url.trim()) {
+                    return siteKeyFromUrl(args.url, pid);
+                  }
+                  if (pid != null) {
+                    return this.pageOrigins.get(pid) || `page:${pid}`;
+                  }
+                  if (this.selectedPageId != null) {
+                    return this.pageOrigins.get(this.selectedPageId) || `page:${this.selectedPageId}`;
+                  }
+                  return "browser:default";
+                }
+
+                beforeCall(name, args) {
+                  const pid = this.extractPageId(args);
+                  if (name === "select_page" && pid != null) {
+                    this.selectedPageId = pid;
+                  } else if (name === "close_page" && pid != null) {
+                    this.pageOrigins.delete(pid);
+                    this.lastActionAt.delete(`page:${pid}`);
+                  }
+                }
+
+                async waitIfNeeded(name, args) {
+                  if (!this.shouldRateLimit(name, args)) return null;
+                  const siteKey = this.resolveSiteKey(args);
+                  if (!siteKey) return null;
+                  const last = this.lastActionAt.get(siteKey);
+                  if (last != null) {
+                    const target = this.minMs + Math.random() * (this.maxMs - this.minMs);
+                    const remaining = target - (Date.now() - last);
+                    if (remaining > 0) {
+                      await sleep(remaining);
+                    }
+                  }
+                  return siteKey;
+                }
+
+                updatePagesFromResult(result) {
+                  const content = result?.content;
+                  if (!Array.isArray(content)) return;
+                  for (const item of content) {
+                    if (typeof item?.text !== "string" || !item.text.includes("## Pages")) continue;
+                    let inPages = false;
+                    let parsedAny = false;
+                    const seen = new Set();
+                    for (const line of item.text.split(/\r?\n/)) {
+                      const trimmed = line.trim();
+                      if (trimmed === "## Pages") {
+                        inPages = true;
+                        continue;
+                      }
+                      if (inPages) {
+                        if (trimmed.startsWith("## ")) break;
+                        const m = PAGE_LINE_RE.exec(line);
+                        if (!m) continue;
+                        parsedAny = true;
+                        const pid = Number(m[1]);
+                        const url = m[2];
+                        const selected = Boolean(m[3]);
+                        seen.add(pid);
+                        const origin = siteKeyFromUrl(url, pid);
+                        if (origin) this.pageOrigins.set(pid, origin);
+                        if (selected) this.selectedPageId = pid;
+                      }
+                    }
+                    if (parsedAny) {
+                      for (const oldPid of [...this.pageOrigins.keys()]) {
+                        if (!seen.has(oldPid)) {
+                          this.pageOrigins.delete(oldPid);
+                          this.lastActionAt.delete(`page:${oldPid}`);
+                        }
+                      }
+                    }
+                  }
+                }
+
+                afterCall(name, args, siteKey, result) {
+                  this.updatePagesFromResult(result);
+                  const pid = this.extractPageId(args);
+                  if (name === "navigate_page" && pid != null && typeof args?.url === "string" && args.url.trim()) {
+                    const navOrigin = siteKeyFromUrl(args.url, pid);
+                    if (navOrigin) this.pageOrigins.set(pid, navOrigin);
+                  }
+                  if (this.maxMs <= 0 || !RATE_LIMITED_TOOLS.has(name)) return;
+                  const now = Date.now();
+                  if (siteKey) this.lastActionAt.set(siteKey, now);
+                  if (pid != null) {
+                    const finalKey = this.pageOrigins.get(pid);
+                    if (finalKey && (finalKey === siteKey || !finalKey.startsWith("page:"))) {
+                      this.lastActionAt.set(finalKey, now);
+                    }
+                  }
+                }
+              }
+
+              async function main() {
+                const cfg = parseArgs(process.argv.slice(2));
+                const { server: shimServer, localPort } = await startCdpShim(cfg.hostCdpHost, cfg.hostCdpPort);
+                const pacer = new ClickPacer(cfg.clickDelayMin, cfg.clickDelayMax);
+
+                const childEnv = {
+                  ...process.env,
+                  CHROME_DEVTOOLS_MCP_NO_USAGE_STATISTICS: "1",
+                  NO_PROXY: [process.env.NO_PROXY, "127.0.0.1", "localhost", "::1"].filter(Boolean).join(","),
+                  no_proxy: [process.env.no_proxy, "127.0.0.1", "localhost", "::1"].filter(Boolean).join(","),
+                };
+
+                const child = spawn(
+                  "npx",
+                  [
+                    "-y",
+                    cfg.packageSpec,
+                    "--browserUrl",
+                    `http://127.0.0.1:${localPort}`,
+                    "--no-usage-statistics",
+                    "--no-performance-crux",
+                    "--no-category-performance",
+                    "--no-category-memory",
+                    "--no-devtools-comments",
+                  ],
+                  {
+                    stdio: ["pipe", "pipe", "inherit"],
+                    env: childEnv,
+                  }
+                );
+
+                const pendingCalls = new Map();
+
+                const childRl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+                childRl.on("line", (line) => {
+                  if (!line.trim()) return;
+                  try {
+                    const msg = JSON.parse(line);
+                    if (msg && msg.id !== undefined && pendingCalls.has(msg.id)) {
+                      const meta = pendingCalls.get(msg.id);
+                      pendingCalls.delete(msg.id);
+                      pacer.afterCall(meta.name, meta.args, meta.siteKey, msg.result);
+                      meta.resolveDone();
+                    }
+                  } catch {}
+                  process.stdout.write(line + "\n");
+                });
+
+                let callChain = Promise.resolve();
+
+                const stdinRl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+                stdinRl.on("line", (line) => {
+                  if (!line.trim()) return;
+                  let msg;
+                  try {
+                    msg = JSON.parse(line);
+                  } catch {
+                    child.stdin.write(line + "\n");
+                    return;
+                  }
+
+                  if (msg && msg.method === "tools/call" && msg.params && typeof msg.params.name === "string") {
+                    const name = msg.params.name;
+                    const args = msg.params.arguments || {};
+                    callChain = callChain.then(async () => {
+                      pacer.beforeCall(name, args);
+                      const siteKey = await pacer.waitIfNeeded(name, args);
+                      let resolveDone = () => {};
+                      const donePromise = new Promise((res) => {
+                        resolveDone = res;
+                      });
+                      if (msg.id !== undefined) {
+                        pendingCalls.set(msg.id, { name, args, siteKey, resolveDone });
+                      } else {
+                        resolveDone();
+                      }
+                      child.stdin.write(line + "\n");
+                      await donePromise;
+                    });
+                  } else {
+                    child.stdin.write(line + "\n");
+                  }
+                });
+
+                const shutdown = (code = 0) => {
+                  for (const meta of pendingCalls.values()) meta.resolveDone();
+                  pendingCalls.clear();
+                  try {
+                    child.kill();
+                  } catch {}
+                  try {
+                    shimServer.close();
+                  } catch {}
+                  process.exit(code);
+                };
+
+                stdinRl.on("close", () => shutdown(0));
+                child.on("exit", (code) => shutdown(code ?? 0));
+                process.on("SIGINT", () => shutdown(0));
+                process.on("SIGTERM", () => shutdown(0));
+              }
+
+              main().catch((err) => {
+                process.stderr.write(`[host-browser-cdp-mcp] Fatal: ${err?.stack || err}\n`);
+                process.exit(1);
+              });
+              HOST_BROWSER_CDP_MCP_EOF
+              chmod +x /home/agent/.local/bin/host-browser-cdp-mcp.mjs
+        - description: Register host-browser stdio MCP server for Pi
           command:
             - sh
             - -c
@@ -45,11 +532,16 @@ capabilities:
               try { data = JSON.parse(fs.readFileSync(p, "utf8")); } catch {}
               if (!data || typeof data !== "object") data = {};
               if (!data.mcpServers || typeof data.mcpServers !== "object") data.mcpServers = {};
-              if (!data.mcpServers["host-browser"]) {
-                data.mcpServers["host-browser"] = {
-                  url: "http://host.docker.internal:${{ kit.args.host_browser_port }}/mcp",
-                  exposure: "direct"
-                };
-                fs.writeFileSync(p, JSON.stringify(data, null, 2) + "\n", "utf8");
-              }
+              data.mcpServers["host-browser"] = {
+                type: "stdio",
+                command: "node",
+                args: [
+                  "/home/agent/.local/bin/host-browser-cdp-mcp.mjs",
+                  "--host-cdp-port", "${{ kit.args.host_browser_port }}",
+                  "--click-delay-min", "${{ kit.args.click_delay_min }}",
+                  "--click-delay-max", "${{ kit.args.click_delay_max }}"
+                ],
+                exposure: "direct"
+              };
+              fs.writeFileSync(p, JSON.stringify(data, null, 2) + "\n", "utf8");
               '
