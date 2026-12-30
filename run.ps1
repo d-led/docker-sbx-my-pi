@@ -205,6 +205,87 @@ function Test-CdpEndpoint([int]$Port) {
     }
 }
 
+function Ensure-SandboxHostBrowserMcp(
+    [string]$SandboxName,
+    [int]$CdpPort
+) {
+    $localMjs = if ($PSScriptRoot) { Join-Path $PSScriptRoot "host-browser-cdp-mcp.mjs" } else { "" }
+    $mjsBytes = $null
+    if ($localMjs -and (Test-Path -LiteralPath $localMjs)) {
+        $mjsBytes = [System.IO.File]::ReadAllBytes($localMjs)
+    } else {
+        try {
+            $resp = Invoke-WebRequest -UseBasicParsing -Uri "https://raw.githubusercontent.com/zubtsov/docker-sbx-my-pi/main/host-browser-cdp-mcp.mjs"
+            $mjsBytes = [System.Text.Encoding]::UTF8.GetBytes([string]$resp.Content)
+        } catch {
+            Write-Warning "Could not fetch host-browser-cdp-mcp.mjs to migrate existing sandbox '$SandboxName'."
+            return
+        }
+    }
+    $mjsB64 = [Convert]::ToBase64String($mjsBytes)
+    $nodeScript = @"
+const fs = require("fs");
+const path = require("path");
+const os = require("os");
+const home = os.homedir();
+const wrapperPath = path.join(home, ".local", "bin", "host-browser-cdp-mcp.mjs");
+const mcpPath = path.join(home, ".pi", "agent", "mcp.json");
+const agentsPath = path.join(home, ".pi", "agent", "AGENTS.md");
+const cdpPort = "$CdpPort";
+
+let changed = false;
+if (!fs.existsSync(wrapperPath)) {
+  fs.mkdirSync(path.dirname(wrapperPath), { recursive: true });
+  fs.writeFileSync(wrapperPath, Buffer.from("$mjsB64", "base64"));
+  fs.chmodSync(wrapperPath, 0o755);
+  changed = true;
+}
+
+fs.mkdirSync(path.dirname(mcpPath), { recursive: true });
+let data = {};
+try { data = JSON.parse(fs.readFileSync(mcpPath, "utf8")); } catch {}
+if (!data || typeof data !== "object") data = {};
+if (!data.mcpServers || typeof data.mcpServers !== "object") data.mcpServers = {};
+const cur = data.mcpServers["host-browser"];
+const desiredArgs = [wrapperPath, "--host-cdp-port", cdpPort, "--click-delay-min", "1.0", "--click-delay-max", "2.0"];
+const isCurrent = cur && cur.type === "stdio" && cur.command === "node" &&
+  Array.isArray(cur.args) && cur.args.includes(wrapperPath) && cur.args.includes(cdpPort);
+if (!isCurrent) {
+  data.mcpServers["host-browser"] = {
+    type: "stdio",
+    command: "node",
+    args: desiredArgs,
+    exposure: "direct"
+  };
+  fs.writeFileSync(mcpPath, JSON.stringify(data, null, 2) + "\n", "utf8");
+  changed = true;
+}
+
+if (fs.existsSync(agentsPath)) {
+  let agents = fs.readFileSync(agentsPath, "utf8");
+  const updated = agents
+    .replace(
+      "For any web browsing or web research, use the ``host-browser`` MCP tools (Selenium 4.52 + WebDriver BiDi in visible headful Chrome on the host) by default, and especially when direct HTTP calls fail, are blocked, return JavaScript-only content, or need login/CAPTCHA help. Never launch a browser inside the sandbox.",
+      "For any web browsing or web research, use the ``host-browser`` MCP tools (official ``chrome-devtools-mcp`` running inside the sandbox and driving a visible vanilla Chrome window on the host over CDP with persistent state and per-origin click pacing) by default, and especially when direct HTTP calls fail, are blocked, return JavaScript-only content, or need login/CAPTCHA help. Never launch a browser inside the sandbox."
+    )
+    .replace(
+      "When a CAPTCHA or other bot-verification challenge appears, never click it yourself: ask a human to complete verification in the visible host Chrome window, call ``browser_wait_for_verification`` to wait for the page to clear, then resume the task.",
+      "When a CAPTCHA, Cloudflare, DataDome, or other bot-verification challenge appears, never click it yourself: ask a human to complete verification in the visible host Chrome window, do not close that tab, and continue other work in separate tabs if needed. Once the human confirms verification is complete (or ``wait_for`` / ``take_snapshot`` confirms the challenge cleared), resume where you left off."
+    );
+  if (updated !== agents) {
+    fs.writeFileSync(agentsPath, updated, "utf8");
+    changed = true;
+  }
+}
+process.stdout.write(changed ? "migrated\n" : "ok\n");
+"@ -replace "`r`n", "`n"
+    $scriptB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($nodeScript))
+    $out = sbx exec --no-progress $SandboxName bash -lc "echo $scriptB64 | base64 -d | node"
+    if ($LASTEXITCODE -eq 0 -and ((($out -join "").Trim()) -eq "migrated")) {
+        Write-Host "Migrated existing sandbox '$SandboxName' to in-sandbox stdio host-browser CDP MCP (port $CdpPort)."
+    }
+}
+
 function Get-HostPowerShellExe {
     $currentPath = $null
     try {
@@ -611,17 +692,20 @@ if (-not $sandboxEntry) {
 }
 
 # sbx normalizes host.docker.internal:<port> to localhost:<port> during policy checks,
-# so ensure localhost:$BrowserPort is allowed even for pre-existing sandboxes.
-$browserTarget = "localhost:$BrowserPort"
-sbx policy check network --sandbox $Sandbox $browserTarget *> $null
-if ($LASTEXITCODE -ne 0) {
-    sbx policy allow network --sandbox $Sandbox $browserTarget | Out-Null
+# so ensure localhost:$BrowserPort and registry.npmjs.org are allowed even for pre-existing sandboxes.
+foreach ($policyTarget in @("localhost:$BrowserPort", "registry.npmjs.org")) {
+    sbx policy check network --sandbox $Sandbox $policyTarget *> $null
     if ($LASTEXITCODE -ne 0) {
-        Write-Warning "Could not allow '$browserTarget' for sandbox '$Sandbox' (exit code $LASTEXITCODE)."
-    } else {
-        Write-Host "Allowed '$browserTarget' in sbx policy for sandbox '$Sandbox'."
+        sbx policy allow network --sandbox $Sandbox $policyTarget | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            Write-Warning "Could not allow '$policyTarget' for sandbox '$Sandbox' (exit code $LASTEXITCODE)."
+        } else {
+            Write-Host "Allowed '$policyTarget' in sbx policy for sandbox '$Sandbox'."
+        }
     }
 }
+
+Ensure-SandboxHostBrowserMcp -SandboxName $Sandbox -CdpPort $BrowserPort
 
 $uvxExe = (Get-Command uvx).Source
 $sbxExe = (Get-Command sbx).Source
