@@ -27,7 +27,7 @@ Modular repositories involved in this stack (from [`zubtsov/wilhelm-kuenstlich#m
 | **Pi Sandbox Kit (`set`)** | [`zubtsov/docker-sbx-my-pi`](https://github.com/zubtsov/docker-sbx-my-pi) | MIT | `ghcr.io/zubtsov/my-pi:latest` + one-liner `run.ps1` |
 | **Pi Web Mixin** | [`zubtsov/docker-sbx-pi-web`](https://github.com/zubtsov/docker-sbx-pi-web) | MIT | `ghcr.io/zubtsov/sbx-pi-web:latest` (pre-baked `@agegr/pi-web`) |
 | **Host Browser MCP + Mixin** | [`zubtsov/host-browser-mcp`](https://github.com/zubtsov/host-browser-mcp) | MIT | Visible Windows Chrome BiDi MCP (`:8765`) + `ghcr.io/zubtsov/sbx-host-browser:latest` |
-| **Local Speech Server** | [`zubtsov/local-speech-server`](https://github.com/zubtsov/local-speech-server) | MIT | EN/DE/RU STT (`tinyasr`, `faster-whisper`) & TTS (`piper`, `neutts-mini`, `kartoffel-nano`) (`:7900`) |
+| **Local Speech Server** | [`zubtsov/local-speech-server`](https://github.com/zubtsov/local-speech-server) | MIT | EN/DE/RU STT (`tinyasr`, `faster-whisper`) & TTS (`piper`, `kartoffel-nano`) (`:7900`) |
 | **Pi Web Voice Gateway** | [`zubtsov/pi-web-voice`](https://github.com/zubtsov/pi-web-voice) | MIT | Voice Dock reverse-proxy gateway (`:7860`), `--sandbox` bridge & Docker `sbx login` UI |
 | **TinyASR Windows Binaries** | [`zubtsov/tinyasr`](https://github.com/zubtsov/tinyasr) | Apache-2.0 | Fork of [`dkaraush/tinyasr`](https://github.com/dkaraush/tinyasr) publishing MSVC x64 `tinyasr.dll` GitHub Releases |
 

@@ -655,7 +655,7 @@ try {
         $uiUrl = "$uiUrl/?cwd=$([uri]::EscapeDataString($sandboxCwd))"
     }
 
-    # Ensure default Piper voices exist and install optional TTS extras (NeuTTS Mini 1, Kartoffel Nano)
+    # Ensure default Piper voices exist and install optional TTS extras (Kartoffel Nano)
     # so switching engines in Host & Voice settings works without missing-module warnings.
     $speechServerSpec = "local-speech-server[all-tts] @ git+https://github.com/zubtsov/local-speech-server.git"
     Write-Host "Ensuring default EN/DE/RU Piper voices..."
