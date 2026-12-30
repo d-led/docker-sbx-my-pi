@@ -1,8 +1,8 @@
 # Public MIT one-liner launcher for the composed my-pi bundle (host requires Docker & Chrome only):
 #   * ghcr.io/zubtsov/my-pi:latest               (docker.io/sbx/pi + sbx-pi-web + in-sandbox chrome-devtools-mcp CDP wrapper)
 #   * Vanilla Windows Chrome                     (visible host Chrome listening on CDP --remote-debugging-port=9222)
-#   * ghcr.io/zubtsov/local-speech-server:latest (GPU-capable Linux container on :7900; voice models downloaded lazily on first run)
-#   * ghcr.io/zubtsov/pi-web-voice:latest        (Voice Dock reverse-proxy gateway container on :7860)
+#   * ghcr.io/zubtsov/local-speech-server:latest (thin CPU container on :7900; voice models downloaded once into shared named volume)
+#   * ghcr.io/zubtsov/pi-web-voice:latest        (thin Alpine Voice Dock reverse-proxy gateway container on :7860)
 #
 # Run directly from Windows PowerShell (no git clone, Python, uv, or Node.js required on host):
 #   irm https://raw.githubusercontent.com/zubtsov/docker-sbx-my-pi/main/run.ps1 | iex
@@ -18,6 +18,8 @@ param(
     [string]$TtsEngine = "piper",
     [string]$SpeechImage = "ghcr.io/zubtsov/local-speech-server:latest",
     [string]$VoiceImage = "ghcr.io/zubtsov/pi-web-voice:latest",
+    [string]$SpeechVolume = "my-pi-speech-data",
+    [string]$VoiceVolume = "my-pi-voice-data",
     [string]$Provider = "",
     [string]$Model = "",
     [string]$MetaApiKeyEnv = "",
@@ -1119,8 +1121,8 @@ $safeSlug = ($Sandbox.ToLowerInvariant() -replace '[^a-z0-9_.-]', '-')
 $voiceNet = "my-pi-voice"
 $speechContainer = "my-pi-speech-$safeSlug"
 $voiceContainer = "my-pi-voice-$safeSlug"
-$speechVolume = "my-pi-speech-data"
-$voiceVolume = "my-pi-voice-data"
+$speechVolume = if ($SpeechVolume) { $SpeechVolume } else { "my-pi-speech-data" }
+$voiceVolume = if ($VoiceVolume) { $VoiceVolume } else { "my-pi-voice-data" }
 
 $browserDataDir = (Join-Path $targetWs ".host-browser").TrimEnd('\', '/')
 $runId = [guid]::NewGuid().ToString("N")
@@ -1177,10 +1179,17 @@ try {
         $uiUrl = "$uiUrl/?cwd=$([uri]::EscapeDataString($sandboxCwd))"
     }
 
-    # Ensure Docker bridge network for the voice containers exists.
+    # Ensure Docker bridge network and shared model/state named volumes exist.
     if ((Invoke-NativeQuiet -FilePath $dockerExe -Arguments @("network", "inspect", $voiceNet)) -ne 0) {
         if ((Invoke-NativeQuiet -FilePath $dockerExe -Arguments @("network", "create", $voiceNet)) -ne 0) {
             throw "Could not create Docker network '$voiceNet'."
+        }
+    }
+    foreach ($vol in @($speechVolume, $voiceVolume)) {
+        if ((Invoke-NativeQuiet -FilePath $dockerExe -Arguments @("volume", "inspect", $vol)) -ne 0) {
+            if ((Invoke-NativeQuiet -FilePath $dockerExe -Arguments @("volume", "create", $vol)) -ne 0) {
+                throw "Could not create Docker volume '$vol'."
+            }
         }
     }
 
@@ -1299,7 +1308,16 @@ try {
         }
     }
 
-    # 3. Attach to running local-speech-server container if healthy, else start fresh (GPU when available).
+    # 3. Attach to running local-speech-server container if healthy, else start fresh.
+    $tinyAsrAliases = @("tinyasr", "tiny-asr", "telegram-tinyasr", "telegram/tinyasr", "telegrammessenger/tinyasr")
+    $isTinyAsr = $tinyAsrAliases -contains $SttModel.Trim().ToLowerInvariant()
+    $effectiveSpeechImage = $SpeechImage
+    if (-not $isTinyAsr -and $effectiveSpeechImage -eq "ghcr.io/zubtsov/local-speech-server:latest") {
+        $effectiveSpeechImage = "ghcr.io/zubtsov/local-speech-server:whisper-cuda"
+        Write-Host "STT model '$SttModel' requires faster-whisper; using image '$effectiveSpeechImage' (sharing volume '$speechVolume')."
+    }
+    $wantsGpu = (-not $isTinyAsr) -or ($effectiveSpeechImage -match "cuda")
+
     $speechAttached = $false
     $speechInfo = Get-DockerContainerInfo -DockerExe $dockerExe -Name $speechContainer
     if ($speechInfo -and $speechInfo.State -and $speechInfo.State.Running) {
@@ -1314,7 +1332,7 @@ try {
         if ($speechInfo) {
             $null = Invoke-NativeQuiet -FilePath $dockerExe -Arguments @("rm", "-f", $speechContainer)
         }
-        $useGpu = (-not $NoGpu) -and (Test-HostNvidiaGpu)
+        $useGpu = $wantsGpu -and (-not $NoGpu) -and (Test-HostNvidiaGpu)
         $speechBaseArgs = @(
             "run", "-d", "--rm",
             "--name", $speechContainer,
@@ -1323,13 +1341,13 @@ try {
             "-v", "${speechVolume}:/data"
         )
         $speechTailArgs = @(
-            $SpeechImage,
+            $effectiveSpeechImage,
             "--stt-model", $SttModel,
             "--tts-engine", $TtsEngine
         )
         $speechStarted = $false
         if ($useGpu) {
-            Write-Host "Starting local-speech-server container on http://127.0.0.1:$SpeechPort with host GPU (STT=$SttModel, TTS=$TtsEngine)..."
+            Write-Host "Starting local-speech-server container on http://127.0.0.1:$SpeechPort with host GPU (STT=$SttModel, TTS=$TtsEngine, volume=$speechVolume)..."
             if ((Invoke-NativeQuiet -FilePath $dockerExe -Arguments ($speechBaseArgs + @("--gpus", "all") + $speechTailArgs)) -eq 0) {
                 $speechStarted = $true
             } else {
@@ -1338,9 +1356,9 @@ try {
             }
         }
         if (-not $speechStarted) {
-            Write-Host "Starting local-speech-server container on http://127.0.0.1:$SpeechPort on CPU (STT=$SttModel, TTS=$TtsEngine)..."
+            Write-Host "Starting local-speech-server container on http://127.0.0.1:$SpeechPort on CPU (STT=$SttModel, TTS=$TtsEngine, volume=$speechVolume)..."
             if ((Invoke-NativeQuiet -FilePath $dockerExe -Arguments ($speechBaseArgs + $speechTailArgs)) -ne 0) {
-                throw "Could not start local-speech-server container ($SpeechImage)."
+                throw "Could not start local-speech-server container ($effectiveSpeechImage)."
             }
         }
     }

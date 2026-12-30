@@ -16,7 +16,7 @@ Only **Docker** and **Google Chrome** need to be installed on the host.
 
 ### Optional
 
-- **NVIDIA GPU + host driver** — accelerates `local-speech-server` inside Docker via `--gpus all` (WSL2 / Docker Desktop GPU passthrough; no host CUDA Toolkit needed). Automatically falls back to CPU if no GPU is available or when `-NoGpu` is passed.
+- **NVIDIA GPU + host driver** — optional; accelerates `faster-whisper` models when using `ghcr.io/zubtsov/local-speech-server:whisper-cuda` (automatically selected by `run.ps1` if you pass a non-`tinyasr` `-SttModel` such as `-SttModel large-v3-turbo`). Default `tinyasr` + `piper` / `kartoffel-nano` runs fast on CPU in the thin `:latest` image.
 - **Microphone & speakers** — only needed if you use the Voice UI in Chrome.
 
 ### Not required on the host
@@ -25,8 +25,8 @@ Only **Docker** and **Google Chrome** need to be installed on the host.
 - Node.js or `npm`
 - `git` (when using the [`run.ps1`](run.ps1) one-liner)
 - Selenium, WebDriver, or browser extensions
-- Pre-downloaded voice models (downloaded lazily on first use into persistent Docker volumes `my-pi-speech-data` and `my-pi-voice-data`)
-- CUDA Toolkit (runtime libraries are bundled inside the `local-speech-server` container image)
+- Pre-downloaded voice models (downloaded lazily on first use into a shared Docker named volume `my-pi-speech-data` reused across container instances; gateway settings live in `my-pi-voice-data`)
+- CUDA Toolkit (only needed in the optional `:whisper-cuda` image tag)
 
 ## Included components
 
@@ -39,9 +39,9 @@ Only **Docker** and **Google Chrome** need to be installed on the host.
 ### Host side (Docker & Chrome ONLY — no Python, `uv`, or Node.js required!)
 
 - **Host Browser:** Plain vanilla Windows Chrome launched with `--user-data-dir=<custom_dir> --remote-debugging-port=9222` (no Selenium, no WebDriver BiDi, no `--enable-automation`, and **no Python/`uv`/Node.js process on the host**). All MCP logic (`chrome-devtools-mcp`, CDP Host-header shim, and per-origin random click/navigation delays) runs inside the sandbox on Node 24.
-- **Containerized voice services** (regular Docker containers started by [`run.ps1`](run.ps1) — not sandboxes, so `local-speech-server` utilizes the host GPU via `--gpus all`; voice models are **not** baked into images and download lazily on first run into persistent Docker volumes):
-  - **Local EN/DE/RU Speech Server:** `ghcr.io/zubtsov/local-speech-server:latest` ([`zubtsov/local-speech-server`](https://github.com/zubtsov/local-speech-server), `127.0.0.1:7900`, GPU CUDA 12 + CPU fallback, `en_GB-jarvis-high` & Piper/Kartoffel TTS, native `libtinyasr.so`)
-  - **Pi Web Voice Gateway & Extension:** `ghcr.io/zubtsov/pi-web-voice:latest` ([`zubtsov/pi-web-voice`](https://github.com/zubtsov/pi-web-voice), `127.0.0.1:7860`)
+- **Containerized voice services** (regular Docker containers started by [`run.ps1`](run.ps1); voice models are **not** baked into images and download once on first run into a shared Docker named volume `my-pi-speech-data` reused across instances):
+  - **Local EN/DE/RU Speech Server:** `ghcr.io/zubtsov/local-speech-server:latest` ([`zubtsov/local-speech-server`](https://github.com/zubtsov/local-speech-server), `127.0.0.1:7900`, thin CPU image `<500 MB` with native `libtinyasr.so`, Piper EN/DE/RU incl. `en_GB-jarvis-high`, and Kartoffel Nano; optional `:whisper-cuda` tag for GPU `faster-whisper`)
+  - **Pi Web Voice Gateway & Extension:** `ghcr.io/zubtsov/pi-web-voice:latest` ([`zubtsov/pi-web-voice`](https://github.com/zubtsov/pi-web-voice), `127.0.0.1:7860`, thin Alpine reverse-proxy gateway)
 
 ## Related repositories
 
