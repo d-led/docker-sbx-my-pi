@@ -208,6 +208,154 @@ function Test-CdpEndpoint([int]$Port) {
     }
 }
 
+function Test-HttpOk([string]$Url, [int]$TimeoutSec = 1) {
+    try {
+        $resp = Invoke-WebRequest -UseBasicParsing -Uri $Url -TimeoutSec $TimeoutSec -ErrorAction Stop
+        return ($resp.StatusCode -ge 200 -and $resp.StatusCode -lt 400)
+    } catch {
+        return $false
+    }
+}
+
+function Test-PiWebReachable([int]$HostPort) {
+    if ($HostPort -le 0) { return $false }
+    try {
+        $resp = Invoke-WebRequest -UseBasicParsing -Uri "http://127.0.0.1:$HostPort/" -TimeoutSec 2 -ErrorAction Stop
+        return ($resp.StatusCode -ge 200 -and $resp.StatusCode -lt 500)
+    } catch {
+        $webResp = $_.Exception.Response
+        if ($webResp -and $webResp.StatusCode) {
+            $code = [int]$webResp.StatusCode
+            return ($code -ge 200 -and $code -lt 500)
+        }
+        return $false
+    }
+}
+
+function Get-DockerContainerInfo([string]$DockerExe, [string]$Name) {
+    if (-not $Name) { return $null }
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $raw = (& $DockerExe inspect $Name 2>$null) -join ""
+        if ($LASTEXITCODE -ne 0 -or -not $raw -or -not $raw.Trim().StartsWith("[")) {
+            return $null
+        }
+        $arr = $raw | ConvertFrom-Json
+        if ($arr -and $arr.Count -gt 0) { return $arr[0] }
+    } catch {
+        return $null
+    } finally {
+        $ErrorActionPreference = $prev
+    }
+    return $null
+}
+
+function Test-DockerContainerRunning([string]$DockerExe, [string]$Name) {
+    $info = Get-DockerContainerInfo -DockerExe $DockerExe -Name $Name
+    return [bool]($info -and $info.State -and $info.State.Running)
+}
+
+function Get-ContainerPublishedHostPort($ContainerInfo, [string]$PortKey) {
+    if (-not $ContainerInfo -or -not $ContainerInfo.NetworkSettings -or -not $ContainerInfo.NetworkSettings.Ports) {
+        return 0
+    }
+    $bindings = $ContainerInfo.NetworkSettings.Ports.$PortKey
+    if (-not $bindings) { return 0 }
+    foreach ($b in @($bindings)) {
+        if ($b -and $b.HostPort) {
+            try { return [int]$b.HostPort } catch {}
+        }
+    }
+    return 0
+}
+
+function Ensure-ContainerOnNetwork([string]$DockerExe, [string]$Network, [string]$ContainerName, $ContainerInfo) {
+    $connected = $false
+    if ($ContainerInfo -and $ContainerInfo.NetworkSettings -and $ContainerInfo.NetworkSettings.Networks) {
+        $netProp = $ContainerInfo.NetworkSettings.Networks.PSObject.Properties[$Network]
+        if ($netProp) { $connected = $true }
+    }
+    if (-not $connected) {
+        $null = Invoke-NativeQuiet -FilePath $DockerExe -Arguments @("network", "connect", $Network, $ContainerName)
+    }
+}
+
+function Get-ContainerCmdArgValue($ContainerInfo, [string]$FlagName) {
+    if (-not $ContainerInfo) { return "" }
+    $argList = @()
+    if ($ContainerInfo.Args) {
+        $argList = @($ContainerInfo.Args | ForEach-Object { [string]$_ })
+    } elseif ($ContainerInfo.Config -and $ContainerInfo.Config.Cmd) {
+        $argList = @($ContainerInfo.Config.Cmd | ForEach-Object { [string]$_ })
+    }
+    for ($i = 0; $i -lt $argList.Count; $i++) {
+        $item = $argList[$i]
+        if ($item -eq $FlagName -and ($i + 1) -lt $argList.Count) {
+            return [string]$argList[$i + 1]
+        }
+        if ($item.StartsWith("$FlagName=")) {
+            return $item.Substring($FlagName.Length + 1)
+        }
+    }
+    return ""
+}
+
+function Wait-HttpOk([string]$Url, [int]$TimeoutSeconds = 3) {
+    $deadline = (Get-Date).AddSeconds([Math]::Max(1, $TimeoutSeconds))
+    while ((Get-Date) -lt $deadline) {
+        if (Test-HttpOk -Url $Url -TimeoutSec 1) { return $true }
+        Start-Sleep -Milliseconds 250
+    }
+    return (Test-HttpOk -Url $Url -TimeoutSec 1)
+}
+
+function Get-ChromeUserDataDirFromCmdLine([string]$CmdLine) {
+    if (-not $CmdLine) { return "" }
+    $patterns = @(
+        '(?i)(?:^|\s)"--user-data-dir=([^"]+)"',
+        "(?i)(?:^|\s)'--user-data-dir=([^']+)'",
+        '(?i)(?:^|\s)--user-data-dir(?:=|\s+)(?:"([^"]+)"|''([^'']+)''|([^\s"'']+))'
+    )
+    foreach ($pattern in $patterns) {
+        $m = [regex]::Match($CmdLine, $pattern)
+        if ($m.Success) {
+            for ($i = 1; $i -lt $m.Groups.Count; $i++) {
+                if ($m.Groups[$i].Success -and $m.Groups[$i].Value) {
+                    return $m.Groups[$i].Value.Trim()
+                }
+            }
+        }
+    }
+    return ""
+}
+
+function Stop-HangingChromeForProfile([string]$BrowserDataDir) {
+    if (-not $BrowserDataDir) { return }
+    $targetDir = [System.IO.Path]::GetFullPath($BrowserDataDir).TrimEnd('\', '/')
+    try {
+        $chromeProcs = @(Get-CimInstance Win32_Process -Filter "Name = 'chrome.exe'" -ErrorAction Stop)
+    } catch {
+        return
+    }
+    $pids = @()
+    foreach ($proc in $chromeProcs) {
+        $rawDir = Get-ChromeUserDataDirFromCmdLine ([string]$proc.CommandLine)
+        if ($rawDir) {
+            try { $norm = [System.IO.Path]::GetFullPath($rawDir).TrimEnd('\', '/') } catch { $norm = $rawDir.TrimEnd('\', '/') }
+            if ([string]::Equals($norm, $targetDir, [System.StringComparison]::OrdinalIgnoreCase)) {
+                $pids += [int]$proc.ProcessId
+            }
+        }
+    }
+    if ($pids.Count -eq 0) { return }
+    Write-Host "Stopping unresponsive Chrome processes locking '$BrowserDataDir'..."
+    foreach ($id in ($pids | Select-Object -Unique)) {
+        try { & taskkill.exe /PID "$id" /T /F 2>$null | Out-Null } catch {}
+    }
+    Start-Sleep -Milliseconds 400
+}
+
 function Get-FreeLoopbackPort([int]$PreferredPort = 0) {
     if ($PreferredPort -ge 1 -and $PreferredPort -le 65535) {
         try {
@@ -1029,16 +1177,35 @@ try {
         $uiUrl = "$uiUrl/?cwd=$([uri]::EscapeDataString($sandboxCwd))"
     }
 
-    # Ensure Docker bridge network for the voice containers exists and remove any stale containers.
+    # Ensure Docker bridge network for the voice containers exists.
     if ((Invoke-NativeQuiet -FilePath $dockerExe -Arguments @("network", "inspect", $voiceNet)) -ne 0) {
         if ((Invoke-NativeQuiet -FilePath $dockerExe -Arguments @("network", "create", $voiceNet)) -ne 0) {
             throw "Could not create Docker network '$voiceNet'."
         }
     }
-    $null = Invoke-NativeQuiet -FilePath $dockerExe -Arguments @("rm", "-f", $speechContainer, $voiceContainer)
 
-    # 1. Start vanilla host Chrome with CDP (no Python/uv/Node needed on host).
-    if (-not (Test-CdpEndpoint -Port $BrowserPort)) {
+    # 1. Attach to existing host Chrome CDP or start vanilla host Chrome with CDP.
+    if (Test-CdpEndpoint -Port $BrowserPort) {
+        Write-Host "Attaching to running host Chrome CDP on http://127.0.0.1:$BrowserPort."
+        $cdpPids = @(Get-ListeningPidsForPort -Port $BrowserPort)
+        if ($cdpPids.Count -gt 0) {
+            $sessionState.browserPid = [int]$cdpPids[0]
+            try {
+                foreach ($cdpPid in $cdpPids) {
+                    $cProc = Get-CimInstance Win32_Process -Filter "ProcessId = $cdpPid" -ErrorAction SilentlyContinue
+                    if ($cProc -and $cProc.Name -ieq "chrome.exe") {
+                        $discoveredDir = Get-ChromeUserDataDirFromCmdLine ([string]$cProc.CommandLine)
+                        if ($discoveredDir) {
+                            $dirs = @($sessionState.browserDataDirs) + @($discoveredDir)
+                            $sessionState.browserDataDirs = @($dirs | Where-Object { $_ } | Select-Object -Unique)
+                        }
+                    }
+                }
+            } catch {}
+            Save-SessionState -StateFile $stateFile -State $sessionState
+        }
+    } else {
+        Stop-HangingChromeForProfile -BrowserDataDir $browserDataDir
         New-Item -ItemType Directory -Path $browserDataDir -Force | Out-Null
         foreach ($lockName in @("DevToolsActivePort", "SingletonLock", "SingletonCookie", "SingletonSocket", "lockfile")) {
             $lockPath = Join-Path $browserDataDir $lockName
@@ -1061,95 +1228,178 @@ try {
             $sessionState.browserPid = [int]$chromeProc.Id
             Save-SessionState -StateFile $stateFile -State $sessionState
         }
-    } else {
-        Write-Host "Host Chrome CDP already listening on http://127.0.0.1:$BrowserPort."
+        $cdpDeadline = (Get-Date).AddSeconds(8)
+        while (-not (Test-CdpEndpoint -Port $BrowserPort) -and (Get-Date) -lt $cdpDeadline) {
+            Start-Sleep -Milliseconds 200
+        }
+        $cdpPids = @(Get-ListeningPidsForPort -Port $BrowserPort)
+        if ($cdpPids.Count -gt 0) {
+            $sessionState.browserPid = [int]$cdpPids[0]
+            Save-SessionState -StateFile $stateFile -State $sessionState
+        }
     }
 
-    # 2. Start @agegr/pi-web inside the sandbox and publish its port to host loopback.
-    $piWebBin = Resolve-SandboxPiWebBin -SandboxName $Sandbox
-    $null = Invoke-NativeQuiet -FilePath $sbxExe -Arguments @("exec", "--no-progress", $Sandbox, $piWebBin, "stop", "--port", "$PiWebPort")
-    $piWebHostPort = Get-FreeLoopbackPort -PreferredPort $PiWebPort
-    Write-Host "Starting pi-web inside sandbox '$Sandbox' (127.0.0.1:$piWebHostPort -> sandbox:$PiWebPort)..."
-    $piWebProc = Start-BackgroundHostProcess -FilePath $sbxExe -ArgumentList @(
-        "exec", "--no-progress", $Sandbox,
-        "env",
-        "PI_WEB_HOSTNAME=0.0.0.0",
-        "PORT=$PiWebPort",
-        "PI_WEB_NO_OPEN=1",
-        "PI_WEB_SKIP_VERSION_CHECK=1",
-        "PI_WEB_ALLOWED_HOSTS=127.0.0.1,localhost,host.docker.internal",
-        "PI_WEB_APP_NAME=Pi Web Voice",
-        $piWebBin, "--port", "$PiWebPort", "--hostname", "0.0.0.0", "--no-open"
-    )
-    $children += $piWebProc
-    $sessionState.piWebHostPort = [int]$piWebHostPort
-    $sessionState.childPids = @($children | ForEach-Object { [int]$_.Id })
-    Save-SessionState -StateFile $stateFile -State $sessionState
-
-    & $sbxExe port publish $Sandbox "${piWebHostPort}:${PiWebPort}/tcp4" | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-        throw "Could not publish sandbox port ${piWebHostPort}:${PiWebPort}/tcp4 for '$Sandbox'."
+    # 2. Attach to already-running @agegr/pi-web inside the sandbox if reachable, else start and publish fresh.
+    $piWebHostPort = 0
+    $sandboxEntry = Get-SandboxEntry -Name $Sandbox
+    if ($sandboxEntry -and $sandboxEntry.status -ieq "running" -and $sandboxEntry.ports) {
+        $existingPorts = @($sandboxEntry.ports | Where-Object { [int]$_.sandbox_port -eq $PiWebPort })
+        foreach ($ep in $existingPorts) {
+            $candidatePort = [int]$ep.host_port
+            if ($candidatePort -gt 0 -and (Test-PiWebReachable -HostPort $candidatePort)) {
+                $piWebHostPort = $candidatePort
+                Write-Host "Attaching to running pi-web in sandbox '$Sandbox' (127.0.0.1:$piWebHostPort -> sandbox:$PiWebPort)."
+                $sessionState.piWebHostPort = [int]$piWebHostPort
+                Save-SessionState -StateFile $stateFile -State $sessionState
+                break
+            }
+        }
     }
 
-    # 3. Start local-speech-server container (GPU-accelerated when available; voice models download lazily into volume).
-    $useGpu = (-not $NoGpu) -and (Test-HostNvidiaGpu)
-    $speechBaseArgs = @(
-        "run", "-d", "--rm",
-        "--name", $speechContainer,
-        "--network", $voiceNet,
-        "-p", "127.0.0.1:${SpeechPort}:7900",
-        "-v", "${speechVolume}:/data"
-    )
-    $speechTailArgs = @(
-        $SpeechImage,
-        "--stt-model", $SttModel,
-        "--tts-engine", $TtsEngine
-    )
-    $speechStarted = $false
-    if ($useGpu) {
-        Write-Host "Starting local-speech-server container on http://127.0.0.1:$SpeechPort with host GPU (STT=$SttModel, TTS=$TtsEngine)..."
-        if ((Invoke-NativeQuiet -FilePath $dockerExe -Arguments ($speechBaseArgs + @("--gpus", "all") + $speechTailArgs)) -eq 0) {
-            $speechStarted = $true
-        } else {
-            Write-Warning "GPU passthrough failed; retrying local-speech-server container on CPU."
+    if ($piWebHostPort -le 0) {
+        # Clear any stale published mappings for $PiWebPort before re-publishing.
+        if ($sandboxEntry -and $sandboxEntry.ports) {
+            $staleSpecs = @(
+                $sandboxEntry.ports |
+                    Where-Object { [int]$_.sandbox_port -eq $PiWebPort } |
+                    ForEach-Object {
+                        $proto = if ($_.protocol) { [string]$_.protocol } else { "tcp4" }
+                        "$($_.host_port):$($_.sandbox_port)/$proto"
+                    } |
+                    Select-Object -Unique
+            )
+            foreach ($spec in $staleSpecs) {
+                $null = Invoke-NativeQuiet -FilePath $sbxExe -Arguments @("port", "unpublish", $Sandbox, $spec)
+            }
+        }
+
+        $piWebBin = Resolve-SandboxPiWebBin -SandboxName $Sandbox
+        $null = Invoke-NativeQuiet -FilePath $sbxExe -Arguments @("exec", "--no-progress", $Sandbox, $piWebBin, "stop", "--port", "$PiWebPort")
+        $piWebHostPort = Get-FreeLoopbackPort -PreferredPort $PiWebPort
+        Write-Host "Starting pi-web inside sandbox '$Sandbox' (127.0.0.1:$piWebHostPort -> sandbox:$PiWebPort)..."
+        $piWebProc = Start-BackgroundHostProcess -FilePath $sbxExe -ArgumentList @(
+            "exec", "--no-progress", $Sandbox,
+            "env",
+            "PI_WEB_HOSTNAME=0.0.0.0",
+            "PORT=$PiWebPort",
+            "PI_WEB_NO_OPEN=1",
+            "PI_WEB_SKIP_VERSION_CHECK=1",
+            "PI_WEB_ALLOWED_HOSTS=127.0.0.1,localhost,host.docker.internal",
+            "PI_WEB_APP_NAME=Pi Web Voice",
+            $piWebBin, "--port", "$PiWebPort", "--hostname", "0.0.0.0", "--no-open"
+        )
+        $children += $piWebProc
+        $sessionState.piWebHostPort = [int]$piWebHostPort
+        $sessionState.childPids = @($children | ForEach-Object { [int]$_.Id })
+        Save-SessionState -StateFile $stateFile -State $sessionState
+
+        & $sbxExe port publish $Sandbox "${piWebHostPort}:${PiWebPort}/tcp4" | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            throw "Could not publish sandbox port ${piWebHostPort}:${PiWebPort}/tcp4 for '$Sandbox'."
+        }
+    }
+
+    # 3. Attach to running local-speech-server container if healthy, else start fresh (GPU when available).
+    $speechAttached = $false
+    $speechInfo = Get-DockerContainerInfo -DockerExe $dockerExe -Name $speechContainer
+    if ($speechInfo -and $speechInfo.State -and $speechInfo.State.Running) {
+        $existingSpeechPort = Get-ContainerPublishedHostPort -ContainerInfo $speechInfo -PortKey "7900/tcp"
+        if ($existingSpeechPort -eq $SpeechPort -and (Wait-HttpOk -Url "http://127.0.0.1:$SpeechPort/healthz" -TimeoutSeconds 2)) {
+            Ensure-ContainerOnNetwork -DockerExe $dockerExe -Network $voiceNet -ContainerName $speechContainer -ContainerInfo $speechInfo
+            Write-Host "Attaching to running local-speech-server container '$speechContainer' on http://127.0.0.1:$SpeechPort."
+            $speechAttached = $true
+        }
+    }
+    if (-not $speechAttached) {
+        if ($speechInfo) {
             $null = Invoke-NativeQuiet -FilePath $dockerExe -Arguments @("rm", "-f", $speechContainer)
         }
-    }
-    if (-not $speechStarted) {
-        Write-Host "Starting local-speech-server container on http://127.0.0.1:$SpeechPort on CPU (STT=$SttModel, TTS=$TtsEngine)..."
-        if ((Invoke-NativeQuiet -FilePath $dockerExe -Arguments ($speechBaseArgs + $speechTailArgs)) -ne 0) {
-            throw "Could not start local-speech-server container ($SpeechImage)."
+        $useGpu = (-not $NoGpu) -and (Test-HostNvidiaGpu)
+        $speechBaseArgs = @(
+            "run", "-d", "--rm",
+            "--name", $speechContainer,
+            "--network", $voiceNet,
+            "-p", "127.0.0.1:${SpeechPort}:7900",
+            "-v", "${speechVolume}:/data"
+        )
+        $speechTailArgs = @(
+            $SpeechImage,
+            "--stt-model", $SttModel,
+            "--tts-engine", $TtsEngine
+        )
+        $speechStarted = $false
+        if ($useGpu) {
+            Write-Host "Starting local-speech-server container on http://127.0.0.1:$SpeechPort with host GPU (STT=$SttModel, TTS=$TtsEngine)..."
+            if ((Invoke-NativeQuiet -FilePath $dockerExe -Arguments ($speechBaseArgs + @("--gpus", "all") + $speechTailArgs)) -eq 0) {
+                $speechStarted = $true
+            } else {
+                Write-Warning "GPU passthrough failed; retrying local-speech-server container on CPU."
+                $null = Invoke-NativeQuiet -FilePath $dockerExe -Arguments @("rm", "-f", $speechContainer)
+            }
+        }
+        if (-not $speechStarted) {
+            Write-Host "Starting local-speech-server container on http://127.0.0.1:$SpeechPort on CPU (STT=$SttModel, TTS=$TtsEngine)..."
+            if ((Invoke-NativeQuiet -FilePath $dockerExe -Arguments ($speechBaseArgs + $speechTailArgs)) -ne 0) {
+                throw "Could not start local-speech-server container ($SpeechImage)."
+            }
         }
     }
 
-    # 4. Start pi-web-voice gateway container connected to local-speech-server and host-published pi-web.
-    Write-Host "Starting pi-web-voice container for sandbox '$Sandbox' on $uiUrl (Ctrl+C or close window to stop)..."
-    $voiceProc = Start-BackgroundHostProcess -FilePath $dockerExe -ArgumentList @(
-        "run", "--rm",
-        "--name", $voiceContainer,
-        "--network", $voiceNet,
-        "--add-host=host.docker.internal:host-gateway",
-        "-p", "127.0.0.1:${UiPort}:7860",
-        "-v", "${voiceVolume}:/data",
-        $VoiceImage,
-        "--pi-web-url", "http://host.docker.internal:$piWebHostPort",
-        "--sandbox-label", $Sandbox,
-        "--speech-server-url", "http://${speechContainer}:7900"
-    )
-    $children += $voiceProc
+    # 4. Attach to running pi-web-voice gateway container if matching and healthy, else start fresh.
+    $expectedPiWebUrl = "http://host.docker.internal:$piWebHostPort"
+    $expectedSpeechUrl = "http://${speechContainer}:7900"
+    $voiceAttached = $false
+    $voiceInfo = Get-DockerContainerInfo -DockerExe $dockerExe -Name $voiceContainer
+    if ($voiceInfo -and $voiceInfo.State -and $voiceInfo.State.Running) {
+        $existingUiPort = Get-ContainerPublishedHostPort -ContainerInfo $voiceInfo -PortKey "7860/tcp"
+        $existingPiWebUrl = Get-ContainerCmdArgValue -ContainerInfo $voiceInfo -FlagName "--pi-web-url"
+        $existingSpeechUrl = Get-ContainerCmdArgValue -ContainerInfo $voiceInfo -FlagName "--speech-server-url"
+        if (
+            $existingUiPort -eq $UiPort -and
+            $existingPiWebUrl -eq $expectedPiWebUrl -and
+            $existingSpeechUrl -eq $expectedSpeechUrl -and
+            (Wait-HttpOk -Url "http://127.0.0.1:$UiPort/healthz" -TimeoutSeconds 2)
+        ) {
+            Ensure-ContainerOnNetwork -DockerExe $dockerExe -Network $voiceNet -ContainerName $voiceContainer -ContainerInfo $voiceInfo
+            Write-Host "Attaching to running pi-web-voice container '$voiceContainer' on $uiUrl (Ctrl+C or close window to stop)..."
+            $voiceAttached = $true
+        }
+    }
+    if (-not $voiceAttached) {
+        if ($voiceInfo) {
+            $null = Invoke-NativeQuiet -FilePath $dockerExe -Arguments @("rm", "-f", $voiceContainer)
+        }
+        Write-Host "Starting pi-web-voice container for sandbox '$Sandbox' on $uiUrl (Ctrl+C or close window to stop)..."
+        $voiceRunArgs = @(
+            "run", "-d", "--rm",
+            "--name", $voiceContainer,
+            "--network", $voiceNet,
+            "--add-host=host.docker.internal:host-gateway",
+            "-p", "127.0.0.1:${UiPort}:7860",
+            "-v", "${voiceVolume}:/data",
+            $VoiceImage,
+            "--pi-web-url", $expectedPiWebUrl,
+            "--sandbox-label", $Sandbox,
+            "--speech-server-url", $expectedSpeechUrl
+        )
+        if ((Invoke-NativeQuiet -FilePath $dockerExe -Arguments $voiceRunArgs) -ne 0) {
+            throw "Could not start pi-web-voice container ($VoiceImage)."
+        }
+    }
+
+    $logArgs = if ($voiceAttached) { @("logs", "-f", "--tail", "25", $voiceContainer) } else { @("logs", "-f", $voiceContainer) }
+    $voiceLogProc = Start-BackgroundHostProcess -FilePath $dockerExe -ArgumentList $logArgs
+    $children += $voiceLogProc
     $sessionState.childPids = @($children | ForEach-Object { [int]$_.Id })
     Save-SessionState -StateFile $stateFile -State $sessionState
 
     if (-not $NoOpen) {
         $healthDeadline = (Get-Date).AddSeconds(60)
-        while (-not $voiceProc.HasExited -and (Get-Date) -lt $healthDeadline) {
-            try {
-                $resp = Invoke-WebRequest -UseBasicParsing -Uri "http://127.0.0.1:$UiPort/healthz" -TimeoutSec 1 -ErrorAction Stop
-                if ($resp.StatusCode -eq 200) { break }
-            } catch {}
+        while (-not $voiceLogProc.HasExited -and (Get-Date) -lt $healthDeadline) {
+            if (Test-HttpOk -Url "http://127.0.0.1:$UiPort/healthz" -TimeoutSec 1) { break }
             Start-Sleep -Milliseconds 300
         }
-        if (-not $voiceProc.HasExited) {
+        if (Test-DockerContainerRunning -DockerExe $dockerExe -Name $voiceContainer) {
             Start-Process $uiUrl
         }
     }
@@ -1164,7 +1414,16 @@ try {
     }
 
     $stopRequested = $false
-    while (-not $stopRequested -and -not $voiceProc.HasExited) {
+    while (-not $stopRequested) {
+        if ($voiceLogProc.HasExited) {
+            if (-not (Test-DockerContainerRunning -DockerExe $dockerExe -Name $voiceContainer)) {
+                break
+            }
+            $voiceLogProc = Start-BackgroundHostProcess -FilePath $dockerExe -ArgumentList @("logs", "-f", "--tail", "0", $voiceContainer)
+            $children += $voiceLogProc
+            $sessionState.childPids = @($children | ForEach-Object { [int]$_.Id })
+            Save-SessionState -StateFile $stateFile -State $sessionState
+        }
         if ($treatCtrlCAsInput) {
             try {
                 while ([Console]::KeyAvailable) {
