@@ -544,7 +544,7 @@ process.stdout.write(changed ? "migrated\n" : "ok\n");
 
 function Ensure-SandboxPiExtensions(
     [string]$SandboxName,
-    [string[]]$ExtensionNames = @("native-pdf.js")
+    [string[]]$ExtensionNames = @("compact-system-prompt.js", "native-pdf.js")
 ) {
     $files = @()
     foreach ($extName in $ExtensionNames) {
