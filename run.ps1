@@ -740,8 +740,7 @@ if (-not $sandboxEntry) {
 # sbx normalizes host.docker.internal:<port> to localhost:<port> during policy checks,
 # so ensure localhost:$BrowserPort and registry.npmjs.org are allowed even for pre-existing sandboxes.
 foreach ($policyTarget in @("localhost:$BrowserPort", "registry.npmjs.org")) {
-    sbx policy check network --sandbox $Sandbox $policyTarget *> $null
-    if ($LASTEXITCODE -ne 0) {
+    if ((Invoke-NativeQuiet -FilePath "sbx" -Arguments @("policy", "check", "network", "--sandbox", $Sandbox, $policyTarget)) -ne 0) {
         sbx policy allow network --sandbox $Sandbox $policyTarget | Out-Null
         if ($LASTEXITCODE -ne 0) {
             Write-Warning "Could not allow '$policyTarget' for sandbox '$Sandbox' (exit code $LASTEXITCODE)."
@@ -786,7 +785,6 @@ $sessionState = [ordered]@{
     sbxPath        = $sbxExe
     dockerPath     = $dockerExe
     containers     = @($speechContainer, $voiceContainer)
-    startedAtUtc   = ""
     childPids      = @()
 }
 Save-SessionState -StateFile $stateFile -State $sessionState
@@ -823,9 +821,6 @@ try {
         }
     }
     $null = Invoke-NativeQuiet -FilePath $dockerExe -Arguments @("rm", "-f", $speechContainer, $voiceContainer)
-
-    $sessionState.startedAtUtc = [DateTimeOffset]::UtcNow.ToString("o")
-    Save-SessionState -StateFile $stateFile -State $sessionState
 
     # 1. Start vanilla host Chrome with CDP (no Python/uv/Node needed on host).
     if (-not (Test-CdpEndpoint -Port $BrowserPort)) {
@@ -909,9 +904,6 @@ try {
     }
 
     # 4. Start pi-web-voice gateway container connected to local-speech-server and host-published pi-web.
-    if (-not $NoOpen) {
-        Start-Process $uiUrl
-    }
     Write-Host "Starting pi-web-voice container for sandbox '$Sandbox' on $uiUrl (Ctrl+C or close window to stop)..."
     $voiceProc = Start-Process -FilePath $dockerExe -ArgumentList @(
         "run", "--rm",
@@ -929,6 +921,20 @@ try {
     $children += $voiceProc
     $sessionState.childPids = @($children | ForEach-Object { [int]$_.Id })
     Save-SessionState -StateFile $stateFile -State $sessionState
+
+    if (-not $NoOpen) {
+        $healthDeadline = (Get-Date).AddSeconds(60)
+        while (-not $voiceProc.HasExited -and (Get-Date) -lt $healthDeadline) {
+            try {
+                $resp = Invoke-WebRequest -UseBasicParsing -Uri "http://127.0.0.1:$UiPort/healthz" -TimeoutSec 1 -ErrorAction Stop
+                if ($resp.StatusCode -eq 200) { break }
+            } catch {}
+            Start-Sleep -Milliseconds 300
+        }
+        if (-not $voiceProc.HasExited) {
+            Start-Process $uiUrl
+        }
+    }
 
     while (-not $voiceProc.HasExited) {
         Start-Sleep -Milliseconds 200
