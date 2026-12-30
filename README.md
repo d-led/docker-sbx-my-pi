@@ -2,6 +2,32 @@
 
 Personal Docker Sandbox Kit (v3 `kind: set`) for the **Pi coding agent**, published as `ghcr.io/zubtsov/my-pi`.
 
+## Host requirements
+
+Only **Docker** and **Google Chrome** need to be installed on the host.
+
+### Required
+
+| Requirement | Notes |
+|---|---|
+| **Docker** | Docker Desktop running with the `docker` CLI on `PATH`. Also needs the Docker Sandboxes CLI (`sbx`) — [`run.ps1`](run.ps1) installs `Docker.sbx` automatically via `winget` if it is missing. |
+| **Google Chrome** | Standard desktop installation (`chrome.exe`). Launched directly with `--remote-debugging-port=9222` and a persistent profile folder (`<workspace>\.host-browser`). |
+| **PowerShell** (for [`run.ps1`](run.ps1)) | Built-in Windows PowerShell 5.1+ (used by the Option 2 one-liner). Option 1 (`sbx` directly) has no PowerShell requirement. |
+
+### Optional
+
+- **NVIDIA GPU + host driver** — accelerates `local-speech-server` inside Docker via `--gpus all` (WSL2 / Docker Desktop GPU passthrough; no host CUDA Toolkit needed). Automatically falls back to CPU if no GPU is available or when `-NoGpu` is passed.
+- **Microphone & speakers** — only needed if you use the Voice UI in Chrome.
+
+### Not required on the host
+
+- Python, `uv`, or `uvx`
+- Node.js or `npm`
+- `git` (when using the [`run.ps1`](run.ps1) one-liner)
+- Selenium, WebDriver, or browser extensions
+- Pre-downloaded voice models (downloaded lazily on first use into persistent Docker volumes `my-pi-speech-data` and `my-pi-voice-data`)
+- CUDA Toolkit (runtime libraries are bundled inside the `local-speech-server` container image)
+
 ## Included components
 
 | Ref / Capability | Role | Source |
