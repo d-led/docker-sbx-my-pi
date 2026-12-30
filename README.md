@@ -34,7 +34,8 @@ Only **Docker** and **Google Chrome** need to be installed on the host.
 |---|---|---|
 | `docker.io/sbx/pi:latest` | Official Pi workload (Debian 13 / trixie, Node 24, `pi`, `git`, `curl`, `jq`, `rg`, `fd`, `docker` CLI, clipboard bridge) | Docker Hub `sbx/pi` |
 | `ghcr.io/zubtsov/sbx-pi-web:latest` | Pre-installs `@agegr/pi-web` (`/usr/local/bin/pi-web`) so Pi Web launches immediately on boot | [`zubtsov/docker-sbx-pi-web`](https://github.com/zubtsov/docker-sbx-pi-web) |
-| Built-in `host-browser` capabilities (`set.yaml`) | Installs [`host-browser-cdp-mcp.mjs`](host-browser-cdp-mcp.mjs) inside the sandbox, registers stdio `host-browser` MCP (`chrome-devtools-mcp` + per-origin click pacing + CDP shim), allows `host.docker.internal:<port>`, and adds CAPTCHA/cookie rules | [`set.yaml`](set.yaml) + [`host-browser-cdp-mcp.mjs`](host-browser-cdp-mcp.mjs) |
+| Built-in `host-browser` capabilities (`set.yaml`) | Installs [`host-browser-cdp-mcp.mjs`](host-browser-cdp-mcp.mjs) inside the sandbox, registers stdio `host-browser` MCP (`chrome-devtools-mcp` + per-origin click pacing + automatic JS settle wait + CDP shim), allows `host.docker.internal:<port>`, and adds CAPTCHA/cookie rules | [`set.yaml`](set.yaml) + [`host-browser-cdp-mcp.mjs`](host-browser-cdp-mcp.mjs) |
+| Built-in Pi extensions (`pi-extensions/`) | Installs [`native-pdf.js`](pi-extensions/native-pdf.js) into `~/.pi/agent/extensions/` so multimodal models (e.g. `muse-ember-1.1`, Claude, Gemini, OpenAI) receive attached `@*.pdf` and `read` PDF files natively instead of running local Python parsers | [`pi-extensions/native-pdf.js`](pi-extensions/native-pdf.js) |
 
 ### Host side (Docker & Chrome ONLY — no Python, `uv`, or Node.js required!)
 

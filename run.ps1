@@ -542,6 +542,82 @@ process.stdout.write(changed ? "migrated\n" : "ok\n");
     }
 }
 
+function Ensure-SandboxPiExtensions(
+    [string]$SandboxName,
+    [string[]]$ExtensionNames = @("native-pdf.js")
+) {
+    $files = @()
+    foreach ($extName in $ExtensionNames) {
+        $localPath = if ($PSScriptRoot) { Join-Path (Join-Path $PSScriptRoot "pi-extensions") $extName } else { "" }
+        $bytes = $null
+        if ($localPath -and (Test-Path -LiteralPath $localPath)) {
+            $bytes = [System.IO.File]::ReadAllBytes($localPath)
+        } else {
+            try {
+                $resp = Invoke-WebRequest -UseBasicParsing -Uri "https://raw.githubusercontent.com/zubtsov/docker-sbx-my-pi/main/pi-extensions/$extName"
+                $bytes = [System.Text.Encoding]::UTF8.GetBytes([string]$resp.Content)
+            } catch {
+                Write-Warning "Could not fetch Pi extension '$extName' for sandbox '$SandboxName'."
+                continue
+            }
+        }
+        $files += [ordered]@{
+            name = $extName
+            b64  = [Convert]::ToBase64String($bytes)
+        }
+    }
+    if ($files.Count -eq 0) { return }
+    $payloadB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes(($files | ConvertTo-Json -Compress)))
+    $nodeScript = @"
+const fs = require("fs");
+const path = require("path");
+const os = require("os");
+const extDir = path.join(os.homedir(), ".pi", "agent", "extensions");
+fs.mkdirSync(extDir, { recursive: true });
+const raw = JSON.parse(Buffer.from("$payloadB64", "base64").toString("utf8"));
+const items = Array.isArray(raw) ? raw : [raw];
+const updated = [];
+for (const item of items) {
+  const target = path.join(extDir, path.basename(item.name));
+  const desired = Buffer.from(item.b64, "base64");
+  let existing = null;
+  try { existing = fs.readFileSync(target); } catch {}
+  if (!existing || !existing.equals(desired)) {
+    fs.writeFileSync(target, desired);
+    updated.push(item.name);
+  }
+}
+process.stdout.write(updated.join(",") + "\n");
+"@ -replace "`r`n", "`n"
+    $sbxExe = (Get-Command sbx).Source
+    $safeSandbox = $SandboxName.Replace('"', '\"')
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $sbxExe
+    $psi.Arguments = "exec -i --no-progress `"$safeSandbox`" bash -lc `"node`""
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    try {
+        $scriptBytes = [System.Text.Encoding]::UTF8.GetBytes($nodeScript)
+        $proc.StandardInput.BaseStream.Write($scriptBytes, 0, $scriptBytes.Length)
+        $proc.StandardInput.BaseStream.Flush()
+        $proc.StandardInput.BaseStream.Close()
+        $errTask = $proc.StandardError.ReadToEndAsync()
+        $out = $proc.StandardOutput.ReadToEnd()
+        $err = $errTask.GetAwaiter().GetResult()
+        $proc.WaitForExit()
+        if ($proc.ExitCode -ne 0) {
+            Write-Warning "Could not sync Pi extensions to sandbox '$SandboxName' (exit $($proc.ExitCode)): $($err.Trim())"
+        } elseif ($out.Trim()) {
+            Write-Host "Synced Pi extensions to sandbox '$SandboxName': $($out.Trim())."
+        }
+    } finally {
+        $proc.Dispose()
+    }
+}
+
 function Get-HostPowerShellExe {
     $currentPath = $null
     try {
@@ -1140,6 +1216,7 @@ foreach ($policyTarget in @("localhost:$BrowserPort", "registry.npmjs.org")) {
 }
 
 Ensure-SandboxHostBrowserMcp -SandboxName $Sandbox -CdpPort $BrowserPort -JsWaitTimeoutSec $JsWaitTimeout -JsWaitQuietSec $JsWaitQuiet
+Ensure-SandboxPiExtensions -SandboxName $Sandbox
 
 $dockerExe = (Get-Command docker).Source
 $sbxExe = (Get-Command sbx).Source
