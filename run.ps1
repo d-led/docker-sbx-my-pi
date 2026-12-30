@@ -400,15 +400,72 @@ function Save-SessionState {
     Move-Item -LiteralPath $tmpFile -Destination $StateFile -Force
 }
 
+function Format-Win32Arg([string]$Arg) {
+    if ($null -eq $Arg -or $Arg.Length -eq 0) { return '""' }
+    if ($Arg -notmatch '[\s"]') { return $Arg }
+    $escaped = [regex]::Replace($Arg, '(\\*)"', '$1$1\"')
+    $escaped = [regex]::Replace($escaped, '(\\+)$', '$1$1')
+    return '"' + $escaped + '"'
+}
+
+function Start-BackgroundHostProcess {
+    param(
+        [Parameter(Mandatory = $true)][string]$FilePath,
+        [string[]]$ArgumentList = @()
+    )
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $FilePath
+    $psi.Arguments = (($ArgumentList | ForEach-Object { Format-Win32Arg ([string]$_) }) -join " ")
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardInput = $true
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    try { $proc.StandardInput.Close() } catch {}
+    $null = $proc.Handle
+    return $proc
+}
+
+function Get-ListeningPidsForPort([int]$Port) {
+    if ($Port -le 0) { return @() }
+    try {
+        $conns = @(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction Stop)
+        $pids = @($conns | ForEach-Object { [int]$_.OwningProcess } | Where-Object { $_ -gt 0 } | Select-Object -Unique)
+        if ($pids.Count -gt 0) { return $pids }
+    } catch {}
+    $found = New-Object System.Collections.Generic.List[int]
+    try {
+        $lines = & netstat.exe -ano -p TCP 2>$null
+        foreach ($line in $lines) {
+            if ($line -match "^\s*TCP\s+\S+:$Port\s+\S+\s+LISTENING\s+(\d+)\s*$") {
+                $procId = [int]$matches[1]
+                if ($procId -gt 0 -and -not $found.Contains($procId)) {
+                    $null = $found.Add($procId)
+                }
+            }
+        }
+    } catch {}
+    return @($found)
+}
+
 function Get-CleanupScriptText {
     return @'
 param(
     [Parameter(Mandatory = $true)][string]$StateFile,
     [int]$WatchPid = 0,
-    [int]$GraceSeconds = 5
+    [int]$GraceSeconds = 2
 )
 
 $ErrorActionPreference = "Continue"
+
+function Refresh-CleanupPath {
+    try {
+        $machinePath = [System.Environment]::GetEnvironmentVariable("Path", "Machine")
+        $userPath = [System.Environment]::GetEnvironmentVariable("Path", "User")
+        $parts = @($env:Path, $machinePath, $userPath) | Where-Object { $_ }
+        if ($parts.Count -gt 0) {
+            $env:Path = ($parts -join ";")
+        }
+    } catch {}
+}
 
 function Normalize-FsPath([string]$PathValue) {
     if (-not $PathValue) { return "" }
@@ -470,44 +527,143 @@ function Stop-ProcessTree([int]$ProcId, [switch]$Force) {
     } catch {}
 }
 
-function Stop-ProfileChromeProcesses([string]$BrowserDataDir) {
-    $targetDir = Normalize-FsPath $BrowserDataDir
-    if (-not $targetDir) { return }
+function Get-ListeningPidsForPort([int]$Port) {
+    if ($Port -le 0) { return @() }
     try {
-        $chromeProcs = @(Get-CimInstance Win32_Process -Filter "Name = 'chrome.exe'" -ErrorAction Stop)
-    } catch {
-        return
-    }
-    if ($chromeProcs.Count -eq 0) { return }
-    $matched = @{}
-    foreach ($proc in $chromeProcs) {
-        $rawDir = Get-UserDataDirFromCmdLine ([string]$proc.CommandLine)
-        if ($rawDir -and [string]::Equals((Normalize-FsPath $rawDir), $targetDir, [System.StringComparison]::OrdinalIgnoreCase)) {
-            $matched[[int]$proc.ProcessId] = [int]$proc.ParentProcessId
-        }
-    }
-    if ($matched.Count -eq 0) { return }
-    $changed = $true
-    while ($changed) {
-        $changed = $false
-        foreach ($proc in $chromeProcs) {
-            $procId = [int]$proc.ProcessId
-            $parentId = [int]$proc.ParentProcessId
-            if (-not $matched.ContainsKey($procId) -and $matched.ContainsKey($parentId)) {
-                $matched[$procId] = $parentId
-                $changed = $true
+        $conns = @(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction Stop)
+        $pids = @($conns | ForEach-Object { [int]$_.OwningProcess } | Where-Object { $_ -gt 0 } | Select-Object -Unique)
+        if ($pids.Count -gt 0) { return $pids }
+    } catch {}
+    $found = New-Object System.Collections.Generic.List[int]
+    try {
+        $lines = & netstat.exe -ano -p TCP 2>$null
+        foreach ($line in $lines) {
+            if ($line -match "^\s*TCP\s+\S+:$Port\s+\S+\s+LISTENING\s+(\d+)\s*$") {
+                $procId = [int]$matches[1]
+                if ($procId -gt 0 -and -not $found.Contains($procId)) {
+                    $null = $found.Add($procId)
+                }
             }
         }
-    }
-    $allIds = @($matched.Keys | Sort-Object)
-    $rootIds = @($allIds | Where-Object { -not $matched.ContainsKey($matched[$_]) })
-    if ($rootIds.Count -eq 0) { $rootIds = $allIds }
-    foreach ($id in $rootIds) {
-        Stop-ProcessTree -ProcId $id
-    }
-    $remaining = Wait-PidsExit -Pids $allIds -TimeoutSeconds 2
-    foreach ($id in $remaining) {
-        Stop-ProcessTree -ProcId $id -Force
+    } catch {}
+    return @($found)
+}
+
+function Stop-ManagedChromeProcesses {
+    param(
+        [string[]]$BrowserDataDirs = @(),
+        [int]$BrowserPort = 0,
+        [int]$BrowserPid = 0
+    )
+    $targetDirs = @(
+        $BrowserDataDirs |
+            ForEach-Object { Normalize-FsPath ([string]$_) } |
+            Where-Object { $_ } |
+            Select-Object -Unique
+    )
+    $portRegex = if ($BrowserPort -gt 0) { "(?i)(?:^|\s)[""']?--remote-debugging-port=$BrowserPort(?:[""']|\s|$)" } else { "" }
+
+    for ($pass = 1; $pass -le 2; $pass++) {
+        try {
+            $chromeProcs = @(Get-CimInstance Win32_Process -Filter "Name = 'chrome.exe'" -ErrorAction Stop)
+        } catch {
+            return
+        }
+        if ($chromeProcs.Count -eq 0) { return }
+
+        $byPid = @{}
+        foreach ($proc in $chromeProcs) {
+            $byPid[[int]$proc.ProcessId] = $proc
+        }
+
+        $portPids = @{}
+        if ($BrowserPort -gt 0) {
+            foreach ($lp in (Get-ListeningPidsForPort -Port $BrowserPort)) {
+                $portPids[$lp] = $true
+            }
+        }
+
+        $matched = @{}
+        foreach ($proc in $chromeProcs) {
+            $procId = [int]$proc.ProcessId
+            $cmdLine = [string]$proc.CommandLine
+            $isMatch = $false
+            if ($BrowserPid -gt 0 -and $procId -eq $BrowserPid) {
+                $isMatch = $true
+            }
+            if (-not $isMatch -and $portPids.ContainsKey($procId)) {
+                $isMatch = $true
+            }
+            if (-not $isMatch -and $portRegex -and $cmdLine -and ($cmdLine -match $portRegex)) {
+                $isMatch = $true
+            }
+            if (-not $isMatch -and $targetDirs.Count -gt 0) {
+                $rawDir = Get-UserDataDirFromCmdLine $cmdLine
+                if ($rawDir) {
+                    $normDir = Normalize-FsPath $rawDir
+                    foreach ($td in $targetDirs) {
+                        if ([string]::Equals($normDir, $td, [System.StringComparison]::OrdinalIgnoreCase)) {
+                            $isMatch = $true
+                            break
+                        }
+                    }
+                }
+            }
+            if ($isMatch) {
+                $matched[$procId] = [int]$proc.ParentProcessId
+            }
+        }
+
+        if ($matched.Count -eq 0) { return }
+
+        # Walk up to root chrome.exe processes so closing catches the whole browser tree.
+        $changed = $true
+        while ($changed) {
+            $changed = $false
+            foreach ($procId in @($matched.Keys)) {
+                $parentId = $matched[$procId]
+                if ($byPid.ContainsKey($parentId) -and -not $matched.ContainsKey($parentId)) {
+                    $matched[$parentId] = [int]$byPid[$parentId].ParentProcessId
+                    $changed = $true
+                }
+            }
+        }
+
+        # Walk down to include all descendant chrome.exe processes (renderers, GPU, crashpad).
+        $changed = $true
+        while ($changed) {
+            $changed = $false
+            foreach ($proc in $chromeProcs) {
+                $procId = [int]$proc.ProcessId
+                $parentId = [int]$proc.ParentProcessId
+                if (-not $matched.ContainsKey($procId) -and $matched.ContainsKey($parentId)) {
+                    $matched[$procId] = $parentId
+                    $changed = $true
+                }
+            }
+        }
+
+        $allIds = @($matched.Keys | Sort-Object)
+        $rootIds = @($allIds | Where-Object { -not $matched.ContainsKey($matched[$_]) })
+        if ($rootIds.Count -eq 0) { $rootIds = $allIds }
+
+        if ($pass -eq 1) {
+            foreach ($id in $rootIds) {
+                Stop-ProcessTree -ProcId $id
+            }
+            $remaining = Wait-PidsExit -Pids $allIds -TimeoutSeconds 2
+        } else {
+            $remaining = $allIds
+        }
+
+        foreach ($id in $remaining) {
+            Stop-ProcessTree -ProcId $id -Force
+        }
+        $stillAlive = Wait-PidsExit -Pids $remaining -TimeoutSeconds 2
+        if ($stillAlive.Count -eq 0 -and ($BrowserPort -le 0 -or (Get-ListeningPidsForPort -Port $BrowserPort).Count -eq 0)) {
+            return
+        }
+        Start-Sleep -Milliseconds 250
     }
 }
 
@@ -518,9 +674,34 @@ function Stop-VoiceContainers($State) {
         $names = @($State.containers | ForEach-Object { [string]$_ } | Where-Object { $_ } | Select-Object -Unique)
     }
     if ($names.Count -eq 0) { return }
+    foreach ($name in $names) {
+        for ($attempt = 1; $attempt -le 3; $attempt++) {
+            try {
+                & $dockerExe rm -f $name 2>$null | Out-Null
+            } catch {}
+            $exists = ""
+            try {
+                $exists = ((& $dockerExe ps -aq --filter "name=^/$name$" 2>$null) -join "").Trim()
+            } catch {}
+            if (-not $exists) { break }
+            Start-Sleep -Milliseconds 500
+        }
+    }
+}
+
+function Get-CleanupSandboxEntry([string]$SbxExe, [string]$SandboxName) {
     try {
-        & $dockerExe rm -f @names 2>$null | Out-Null
+        $raw = (& $SbxExe ls --json 2>$null) -join ""
+        if ($raw -and $raw.Trim().StartsWith("[")) {
+            $items = $raw | ConvertFrom-Json
+            foreach ($item in $items) {
+                if ($item.name -eq $SandboxName) {
+                    return $item
+                }
+            }
+        }
     } catch {}
+    return $null
 }
 
 $isWatchdog = ($WatchPid -gt 0)
@@ -528,9 +709,15 @@ if ($isWatchdog) {
     try {
         $parent = Get-Process -Id $WatchPid -ErrorAction Stop
         $null = $parent.WaitForExit()
-    } catch {}
-    Start-Sleep -Milliseconds 100
+    } catch {
+        while (Test-ProcessAlive -ProcId $WatchPid) {
+            Start-Sleep -Milliseconds 200
+        }
+    }
+    Start-Sleep -Milliseconds 150
 }
+
+Refresh-CleanupPath
 
 if (-not (Test-Path -LiteralPath $StateFile)) {
     exit 0
@@ -552,7 +739,7 @@ $hasLock = $false
 try {
     $mutex = New-Object System.Threading.Mutex($false, $mutexName)
     try {
-        $hasLock = $mutex.WaitOne(30000)
+        $hasLock = $mutex.WaitOne(60000)
     } catch [System.Threading.AbandonedMutexException] {
         $hasLock = $true
     }
@@ -568,6 +755,14 @@ try {
     $state = Get-Content -LiteralPath $StateFile -Raw -Encoding UTF8 | ConvertFrom-Json
     $sandboxName = [string]$state.sandbox
     $piWebPort = [int]$state.piWebPort
+    $piWebHostPort = if ($state.piWebHostPort) { [int]$state.piWebHostPort } else { 0 }
+    $browserPort = if ($state.browserPort) { [int]$state.browserPort } else { 0 }
+    $browserPid = if ($state.browserPid) { [int]$state.browserPid } else { 0 }
+    $browserDataDirs = @()
+    if ($state.browserDataDir) { $browserDataDirs += [string]$state.browserDataDir }
+    if ($state.browserDataDirs) {
+        $browserDataDirs += @($state.browserDataDirs | ForEach-Object { [string]$_ } | Where-Object { $_ })
+    }
     $sbxExe = if ($state.sbxPath -and (Test-Path -LiteralPath ([string]$state.sbxPath))) { [string]$state.sbxPath } else { "sbx" }
     $childPids = @()
     if ($state.childPids) {
@@ -578,61 +773,55 @@ try {
         Write-Host "Stopping voice containers, Chrome, and sandbox '$sandboxName'..."
     }
 
+    # 1. Stop voice Docker containers first so foreground docker clients exit immediately.
     Stop-VoiceContainers -State $state
 
-    $remaining = @()
+    # 2. Terminate tracked host child processes (sbx exec pi-web, docker logs/run).
     if ($childPids.Count -gt 0) {
-        $remaining = Wait-PidsExit -Pids $childPids -TimeoutSeconds $GraceSeconds
+        $remaining = Wait-PidsExit -Pids $childPids -TimeoutSeconds ([Math]::Min([Math]::Max(0, $GraceSeconds), 1))
         foreach ($id in $remaining) {
             Stop-ProcessTree -ProcId $id -Force
         }
     }
 
-    Stop-ProfileChromeProcesses -BrowserDataDir ([string]$state.browserDataDir)
+    # 3. Close managed Chrome browser (by PID, CDP port, and user-data-dir).
+    Stop-ManagedChromeProcesses -BrowserDataDirs $browserDataDirs -BrowserPort $browserPort -BrowserPid $browserPid
 
+    # 4. Unpublish pi-web ports and stop the Docker Sandbox with retry verification.
     if ($sandboxName) {
-        $entry = $null
-        try {
-            $raw = (& $sbxExe ls --json 2>$null) -join ""
-            if ($raw -and $raw.Trim().StartsWith("[")) {
-                $items = $raw | ConvertFrom-Json
-                foreach ($item in $items) {
-                    if ($item.name -eq $sandboxName) {
-                        $entry = $item
-                        break
-                    }
+        $entry = Get-CleanupSandboxEntry -SbxExe $sbxExe -SandboxName $sandboxName
+        $portSpecs = New-Object System.Collections.Generic.List[string]
+        if ($entry -and $piWebPort -gt 0 -and $entry.ports) {
+            foreach ($p in $entry.ports) {
+                if ([int]$p.sandbox_port -eq $piWebPort) {
+                    $proto = if ($p.protocol) { [string]$p.protocol } else { "tcp4" }
+                    $spec = "$($p.host_port):$($p.sandbox_port)/$proto"
+                    if (-not $portSpecs.Contains($spec)) { $null = $portSpecs.Add($spec) }
                 }
             }
-        } catch {}
+        }
+        if ($piWebHostPort -gt 0 -and $piWebPort -gt 0) {
+            $fallbackSpec = "${piWebHostPort}:${piWebPort}/tcp4"
+            if (-not $portSpecs.Contains($fallbackSpec)) { $null = $portSpecs.Add($fallbackSpec) }
+        }
+        foreach ($spec in $portSpecs) {
+            try {
+                & $sbxExe port unpublish $sandboxName $spec 2>$null | Out-Null
+            } catch {}
+        }
 
-        if ($entry) {
-            if ($piWebPort -gt 0 -and $entry.ports) {
-                $portSpecs = @(
-                    $entry.ports |
-                        Where-Object { [int]$_.sandbox_port -eq $piWebPort } |
-                        ForEach-Object {
-                            $proto = if ($_.protocol) { [string]$_.protocol } else { "tcp4" }
-                            "$($_.host_port):$($_.sandbox_port)/$proto"
-                        } |
-                        Select-Object -Unique
-                )
-                foreach ($spec in $portSpecs) {
-                    try {
-                        & $sbxExe port unpublish $sandboxName $spec 2>$null | Out-Null
-                    } catch {}
-                }
-            }
-            if ($entry.status -eq "running") {
+        $shouldStop = ($null -eq $entry) -or ($entry.status -ine "stopped")
+        if ($shouldStop) {
+            for ($attempt = 1; $attempt -le 3; $attempt++) {
                 try {
                     & $sbxExe stop $sandboxName 2>$null | Out-Null
-                    if ($LASTEXITCODE -ne 0 -and $isWatchdog) {
-                        Start-Sleep -Seconds 1
-                        & $sbxExe stop $sandboxName 2>$null | Out-Null
-                    }
                 } catch {}
-                if (-not $isWatchdog) {
-                    Write-Host "Stopped sandbox '$sandboxName'."
-                }
+                $after = Get-CleanupSandboxEntry -SbxExe $sbxExe -SandboxName $sandboxName
+                if (-not $after -or $after.status -ieq "stopped") { break }
+                Start-Sleep -Seconds 1
+            }
+            if (-not $isWatchdog) {
+                Write-Host "Stopped sandbox '$sandboxName'."
             }
         }
     }
@@ -658,19 +847,41 @@ try {
 '@
 }
 
-function Start-CleanupWatchdog {
+function Start-DetachedCleanup {
     param(
-        [string]$CleanupScript,
-        [string]$StateFile,
-        [int]$WatchPid
+        [Parameter(Mandatory = $true)][string]$CleanupScript,
+        [Parameter(Mandatory = $true)][string]$StateFile,
+        [int]$WatchPid = 0
     )
     $psExe = Get-HostPowerShellExe
+    $argStr = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$CleanupScript`" -StateFile `"$StateFile`" -WatchPid $WatchPid"
+    $cmdLine = "`"$psExe`" $argStr"
+
+    # Spawn via WMI (WmiPrvSE.exe) so the watchdog lives completely outside the CLI's
+    # console process group, ConPTY, and Windows Terminal Job Object and survives window close.
+    try {
+        $startup = New-CimInstance -ClassName Win32_ProcessStartup -Property @{ ShowWindow = [uint16]0 } -ClientOnly -ErrorAction Stop
+        $res = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
+            CommandLine               = $cmdLine
+            ProcessStartupInformation = $startup
+        } -ErrorAction Stop
+        if ($res.ReturnValue -eq 0 -and $res.ProcessId) {
+            return [int]$res.ProcessId
+        }
+    } catch {}
+
+    try {
+        $proc = Start-Process -FilePath $psExe -ArgumentList $argStr -WindowStyle Hidden -PassThru -ErrorAction Stop
+        if ($proc -and $proc.Id) { return [int]$proc.Id }
+    } catch {}
+
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $psExe
-    $psi.Arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$CleanupScript`" -StateFile `"$StateFile`" -WatchPid $WatchPid"
+    $psi.Arguments = $argStr
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow = $true
-    return [System.Diagnostics.Process]::Start($psi)
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    return [int]$proc.Id
 }
 
 if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
@@ -773,24 +984,28 @@ $doneFile = Join-Path $runDir "done"
 [System.IO.File]::WriteAllText($cleanupScript, (Get-CleanupScriptText), [System.Text.Encoding]::UTF8)
 
 $sessionState = [ordered]@{
-    runId          = $runId
-    runDir         = $runDir
-    doneFile       = $doneFile
-    sandbox        = $Sandbox
-    piWebPort      = $PiWebPort
-    browserPort    = $BrowserPort
-    speechPort     = $SpeechPort
-    uiPort         = $UiPort
-    browserDataDir = $browserDataDir
-    sbxPath        = $sbxExe
-    dockerPath     = $dockerExe
-    containers     = @($speechContainer, $voiceContainer)
-    childPids      = @()
+    runId           = $runId
+    runDir          = $runDir
+    doneFile        = $doneFile
+    sandbox         = $Sandbox
+    piWebPort       = $PiWebPort
+    piWebHostPort   = 0
+    browserPort     = $BrowserPort
+    browserPid      = 0
+    speechPort      = $SpeechPort
+    uiPort          = $UiPort
+    browserDataDir  = $browserDataDir
+    browserDataDirs = @($browserDataDir)
+    sbxPath         = $sbxExe
+    dockerPath      = $dockerExe
+    containers      = @($speechContainer, $voiceContainer)
+    childPids       = @()
 }
 Save-SessionState -StateFile $stateFile -State $sessionState
-$watchdogProc = Start-CleanupWatchdog -CleanupScript $cleanupScript -StateFile $stateFile -WatchPid $PID
+$watchdogPid = Start-DetachedCleanup -CleanupScript $cleanupScript -StateFile $stateFile -WatchPid $PID
 
 $children = @()
+$treatCtrlCAsInput = $false
 try {
     if ($resolvedProvider -eq "meta") {
         if ($resolvedMetaKeyEnv) {
@@ -832,7 +1047,7 @@ try {
             }
         }
         Write-Host "Starting vanilla host Chrome with CDP on http://127.0.0.1:$BrowserPort (state: $browserDataDir) ..."
-        $null = Start-Process -FilePath $chromeExe -ArgumentList @(
+        $chromeProc = Start-Process -FilePath $chromeExe -ArgumentList @(
             "--user-data-dir=`"$browserDataDir`"",
             "--remote-debugging-port=$BrowserPort",
             "--no-first-run",
@@ -842,6 +1057,10 @@ try {
             "--start-maximized",
             "about:blank"
         ) -PassThru
+        if ($chromeProc -and $chromeProc.Id) {
+            $sessionState.browserPid = [int]$chromeProc.Id
+            Save-SessionState -StateFile $stateFile -State $sessionState
+        }
     } else {
         Write-Host "Host Chrome CDP already listening on http://127.0.0.1:$BrowserPort."
     }
@@ -851,7 +1070,7 @@ try {
     $null = Invoke-NativeQuiet -FilePath $sbxExe -Arguments @("exec", "--no-progress", $Sandbox, $piWebBin, "stop", "--port", "$PiWebPort")
     $piWebHostPort = Get-FreeLoopbackPort -PreferredPort $PiWebPort
     Write-Host "Starting pi-web inside sandbox '$Sandbox' (127.0.0.1:$piWebHostPort -> sandbox:$PiWebPort)..."
-    $piWebProc = Start-Process -FilePath $sbxExe -ArgumentList @(
+    $piWebProc = Start-BackgroundHostProcess -FilePath $sbxExe -ArgumentList @(
         "exec", "--no-progress", $Sandbox,
         "env",
         "PI_WEB_HOSTNAME=0.0.0.0",
@@ -859,11 +1078,11 @@ try {
         "PI_WEB_NO_OPEN=1",
         "PI_WEB_SKIP_VERSION_CHECK=1",
         "PI_WEB_ALLOWED_HOSTS=127.0.0.1,localhost,host.docker.internal",
-        '"PI_WEB_APP_NAME=Pi Web Voice"',
+        "PI_WEB_APP_NAME=Pi Web Voice",
         $piWebBin, "--port", "$PiWebPort", "--hostname", "0.0.0.0", "--no-open"
-    ) -NoNewWindow -PassThru
-    $null = $piWebProc.Handle
+    )
     $children += $piWebProc
+    $sessionState.piWebHostPort = [int]$piWebHostPort
     $sessionState.childPids = @($children | ForEach-Object { [int]$_.Id })
     Save-SessionState -StateFile $stateFile -State $sessionState
 
@@ -905,7 +1124,7 @@ try {
 
     # 4. Start pi-web-voice gateway container connected to local-speech-server and host-published pi-web.
     Write-Host "Starting pi-web-voice container for sandbox '$Sandbox' on $uiUrl (Ctrl+C or close window to stop)..."
-    $voiceProc = Start-Process -FilePath $dockerExe -ArgumentList @(
+    $voiceProc = Start-BackgroundHostProcess -FilePath $dockerExe -ArgumentList @(
         "run", "--rm",
         "--name", $voiceContainer,
         "--network", $voiceNet,
@@ -916,8 +1135,7 @@ try {
         "--pi-web-url", "http://host.docker.internal:$piWebHostPort",
         "--sandbox-label", $Sandbox,
         "--speech-server-url", "http://${speechContainer}:7900"
-    ) -NoNewWindow -PassThru
-    $null = $voiceProc.Handle
+    )
     $children += $voiceProc
     $sessionState.childPids = @($children | ForEach-Object { [int]$_.Id })
     Save-SessionState -StateFile $stateFile -State $sessionState
@@ -936,17 +1154,58 @@ try {
         }
     }
 
-    while (-not $voiceProc.HasExited) {
-        Start-Sleep -Milliseconds 200
+    try {
+        if (-not [Console]::IsInputRedirected) {
+            [Console]::TreatControlCAsInput = $true
+            $treatCtrlCAsInput = $true
+        }
+    } catch {
+        $treatCtrlCAsInput = $false
+    }
+
+    $stopRequested = $false
+    while (-not $stopRequested -and -not $voiceProc.HasExited) {
+        if ($treatCtrlCAsInput) {
+            try {
+                while ([Console]::KeyAvailable) {
+                    $key = [Console]::ReadKey($true)
+                    if (($key.Modifiers -band [ConsoleModifiers]::Control) -and $key.Key -eq [ConsoleKey]::C) {
+                        $stopRequested = $true
+                        break
+                    }
+                }
+            } catch {
+                $treatCtrlCAsInput = $false
+            }
+        }
+        if (-not $stopRequested) {
+            Start-Sleep -Milliseconds 150
+        }
     }
 } finally {
-    if ((Test-Path -LiteralPath $cleanupScript) -and (Test-Path -LiteralPath $stateFile)) {
-        & $cleanupScript -StateFile $stateFile -GraceSeconds 5
+    if ($treatCtrlCAsInput) {
+        try { [Console]::TreatControlCAsInput = $false } catch {}
     }
-    if ($watchdogProc -and -not $watchdogProc.HasExited) {
-        Stop-Process -Id $watchdogProc.Id -Force -ErrorAction SilentlyContinue
+    $cleanupCompleted = $false
+    try {
+        if ((Test-Path -LiteralPath $cleanupScript) -and (Test-Path -LiteralPath $stateFile)) {
+            & $cleanupScript -StateFile $stateFile -GraceSeconds 2
+        }
+    } catch {}
+    if ($doneFile -and (Test-Path -LiteralPath $doneFile)) {
+        $cleanupCompleted = $true
     }
-    if ($runDir -and (Test-Path -LiteralPath $runDir)) {
-        Remove-Item -LiteralPath $runDir -Recurse -Force -ErrorAction SilentlyContinue
+    if ($cleanupCompleted) {
+        if ($watchdogPid -gt 0) {
+            Stop-Process -Id $watchdogPid -Force -ErrorAction SilentlyContinue
+        }
+        if ($runDir -and (Test-Path -LiteralPath $runDir)) {
+            Remove-Item -LiteralPath $runDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    } elseif ((Test-Path -LiteralPath $cleanupScript) -and (Test-Path -LiteralPath $stateFile)) {
+        # Inline cleanup did not finish (e.g., interrupted by double Ctrl+C); run detached cleanup now.
+        try {
+            $null = Start-DetachedCleanup -CleanupScript $cleanupScript -StateFile $stateFile -WatchPid 0
+        } catch {}
     }
 }
