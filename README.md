@@ -177,6 +177,27 @@ irm https://raw.githubusercontent.com/zubtsov/docker-sbx-my-pi/main/run.ps1 | ie
 
 Pressing `Ctrl+C` or closing the PowerShell window automatically stops the sandbox (`sbx stop`), unpublishes its `pi-web` port mappings, and stops the profile's Chrome window and voice services until the next run. Sandbox and Chrome profile state (`<workspace>\.host-browser`) are preserved and restart automatically on the next launch.
 
+### Restarting host Chrome if you accidentally close it
+
+Run this from your workspace folder in PowerShell to relaunch vanilla Chrome with the same persistent profile and CDP port (no need to restart the sandbox or `run.ps1`):
+
+```powershell
+$d = "$PWD\.host-browser"
+Remove-Item "$d\DevToolsActivePort","$d\SingletonLock","$d\SingletonCookie","$d\SingletonSocket","$d\lockfile" -Force -ErrorAction SilentlyContinue
+Start-Process "C:\Program Files\Google\Chrome\Application\chrome.exe" -ArgumentList @(
+  "--user-data-dir=`"$d`"",
+  "--remote-debugging-port=9222",
+  "--no-first-run",
+  "--no-default-browser-check",
+  "--disable-search-engine-choice-screen",
+  "--disable-background-mode",
+  "--start-maximized",
+  "about:blank"
+)
+```
+
+Replace `9222` if you overrode `host_browser_port` / `-BrowserPort`, or replace `$PWD\.host-browser` with the path to your workspace's `.host-browser` folder if running from another directory. Your cookies and logins are preserved, and `host-browser` MCP reconnects on the next tool call (or run `/mcp` in Pi if needed).
+
 ### Kit arguments (`set.yaml`)
 
 | Kit arg | Default | Description |
