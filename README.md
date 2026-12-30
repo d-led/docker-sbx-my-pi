@@ -10,12 +10,12 @@ Personal Docker Sandbox Kit (v3 `kind: set`) for the **Pi coding agent**, publis
 | `ghcr.io/zubtsov/sbx-pi-web:latest` | Pre-installs `@agegr/pi-web` (`/usr/local/bin/pi-web`) so Pi Web launches immediately on boot | [`zubtsov/docker-sbx-pi-web`](https://github.com/zubtsov/docker-sbx-pi-web) |
 | Built-in `host-browser` capabilities (`set.yaml`) | Installs [`host-browser-cdp-mcp.mjs`](host-browser-cdp-mcp.mjs) inside the sandbox, registers stdio `host-browser` MCP (`chrome-devtools-mcp` + per-origin click pacing + CDP shim), allows `host.docker.internal:<port>`, and adds CAPTCHA/cookie rules | [`set.yaml`](set.yaml) + [`host-browser-cdp-mcp.mjs`](host-browser-cdp-mcp.mjs) |
 
-### Host side (Chrome only for browsing — no Python, `uv`, or Node.js required!)
+### Host side (Docker & Chrome ONLY — no Python, `uv`, or Node.js required!)
 
 - **Host Browser:** Plain vanilla Windows Chrome launched with `--user-data-dir=<custom_dir> --remote-debugging-port=9222` (no Selenium, no WebDriver BiDi, no `--enable-automation`, and **no Python/`uv`/Node.js process on the host**). All MCP logic (`chrome-devtools-mcp`, CDP Host-header shim, and per-origin random click/navigation delays) runs inside the sandbox on Node 24.
-- **Optional voice host services** (started by [`run.ps1`](run.ps1)):
-  - **Local EN/DE/RU Speech Server:** [`zubtsov/local-speech-server`](https://github.com/zubtsov/local-speech-server) (`127.0.0.1:7900`, using `tinyasr.dll` from [`zubtsov/tinyasr`](https://github.com/zubtsov/tinyasr))
-  - **Pi Web Voice Gateway & Extension:** [`zubtsov/pi-web-voice`](https://github.com/zubtsov/pi-web-voice) (`127.0.0.1:7860`)
+- **Containerized voice services** (regular Docker containers started by [`run.ps1`](run.ps1) — not sandboxes, so `local-speech-server` utilizes the host GPU via `--gpus all`; voice models are **not** baked into images and download lazily on first run into persistent Docker volumes):
+  - **Local EN/DE/RU Speech Server:** `ghcr.io/zubtsov/local-speech-server:latest` ([`zubtsov/local-speech-server`](https://github.com/zubtsov/local-speech-server), `127.0.0.1:7900`, GPU CUDA 12 + CPU fallback, `en_GB-jarvis-high` & Piper/Kartoffel TTS, native `libtinyasr.so`)
+  - **Pi Web Voice Gateway & Extension:** `ghcr.io/zubtsov/pi-web-voice:latest` ([`zubtsov/pi-web-voice`](https://github.com/zubtsov/pi-web-voice), `127.0.0.1:7860`)
 
 ## Related repositories
 
@@ -25,8 +25,8 @@ Modular repositories involved in this stack:
 |---|---|---|---|
 | **Pi Sandbox Kit (`set`) & Browser CDP MCP** | [`zubtsov/docker-sbx-my-pi`](https://github.com/zubtsov/docker-sbx-my-pi) | MIT | `ghcr.io/zubtsov/my-pi:latest`, one-liner [`run.ps1`](run.ps1), and in-sandbox [`host-browser-cdp-mcp.mjs`](host-browser-cdp-mcp.mjs) |
 | **Pi Web Mixin** | [`zubtsov/docker-sbx-pi-web`](https://github.com/zubtsov/docker-sbx-pi-web) | MIT | `ghcr.io/zubtsov/sbx-pi-web:latest` (pre-baked `@agegr/pi-web`) |
-| **Local Speech Server** | [`zubtsov/local-speech-server`](https://github.com/zubtsov/local-speech-server) | MIT | EN/DE/RU STT (`tinyasr`, `faster-whisper`) & TTS (`piper`, `kartoffel-nano`) (`:7900`) |
-| **Pi Web Voice Gateway** | [`zubtsov/pi-web-voice`](https://github.com/zubtsov/pi-web-voice) | MIT | Voice Dock reverse-proxy gateway (`:7860`), `--sandbox` bridge & Docker `sbx login` UI |
+| **Local Speech Server** | [`zubtsov/local-speech-server`](https://github.com/zubtsov/local-speech-server) | MIT | `ghcr.io/zubtsov/local-speech-server:latest` GPU-capable EN/DE/RU STT (`tinyasr`, `faster-whisper`) & TTS (`piper` incl. `en_GB-jarvis-high`, `kartoffel-nano`) (`:7900`) |
+| **Pi Web Voice Gateway** | [`zubtsov/pi-web-voice`](https://github.com/zubtsov/pi-web-voice) | MIT | `ghcr.io/zubtsov/pi-web-voice:latest` Voice Dock reverse-proxy gateway (`:7860`) |
 | **TinyASR Windows Binaries** | [`zubtsov/tinyasr`](https://github.com/zubtsov/tinyasr) | Apache-2.0 | Fork of [`dkaraush/tinyasr`](https://github.com/dkaraush/tinyasr) publishing MSVC x64 `tinyasr.dll` GitHub Releases |
 
 ## Architecture (C4)
@@ -47,14 +47,14 @@ C4Context
 
     Person(developer, "Developer", "Builds and runs Pi on Windows")
 
-    System_Ext(github, "GitHub", "Public MIT repos, run.ps1, uvx sources and TinyASR binaries")
-    System_Ext(sbx, "Docker Sandboxes (sbx)", "Kit pulls, sandbox lifecycle, secrets, policy and ports")
+    System_Ext(github, "GitHub", "Public MIT repos and run.ps1")
+    System_Ext(sbx, "Docker & Sandboxes (sbx)", "Voice containers (GPU), sandbox lifecycle, secrets, policy and ports")
 
     System_Ext(chrome, "Windows Chrome", "Visible vanilla host Chrome with --remote-debugging-port=9222")
 
-    System(myPi, "my-pi Stack", "Composed kit set, launcher and optional voice services")
+    System(myPi, "my-pi Stack", "Composed kit set, launcher and containerized voice services")
 
-    System_Ext(registries, "OCI Registries", "Docker Hub and GHCR kit images")
+    System_Ext(registries, "OCI Registries", "Docker Hub and GHCR kit & voice images")
 
     SystemDb_Ext(workspace, "Project Workspace", "Host directory mounted into sandbox")
 
@@ -84,11 +84,11 @@ C4Container
     title Level 2 — Containers: my-pi Stack
 
     System_Boundary(stack, "my-pi Stack") {
-        Container(chrome, "Vanilla Windows Chrome", "chrome.exe", "Visible host Chrome with custom --user-data-dir and --remote-debugging-port=9222 (no Python/Node host bridge)")
+        Container(chrome, "Vanilla Windows Chrome", "chrome.exe", "Visible host Chrome with custom --user-data-dir and --remote-debugging-port=9222")
         Container(sandbox, "Pi Sandbox Container", "Docker Sandbox / OCI kit set", "Debian 13, Node 24, Pi agent, Pi Web and in-sandbox host-browser-cdp-mcp.mjs + chrome-devtools-mcp")
-        Container(gateway, "pi-web-voice Voice Gateway", "Python via uvx", "Voice Dock reverse proxy and sandbox bridge on host port 7860; browser opens Pi Web UI through it")
-        Container(launcher, "run.ps1 Launcher", "PowerShell", "Bootstraps uv and sbx, starts vanilla Chrome + voice services, creates sandbox and cleanup watchdog")
-        Container(speech, "local-speech-server", "Python via uvx", "Local EN/DE/RU STT and TTS on port 7900")
+        Container(gateway, "pi-web-voice Container", "Docker container (GHCR)", "Voice Dock reverse proxy on host port 7860; browser opens Pi Web UI through it")
+        Container(launcher, "run.ps1 Launcher", "PowerShell (Docker + Chrome only)", "Starts vanilla Chrome, sandbox pi-web, GPU speech container, voice gateway container and cleanup watchdog")
+        Container(speech, "local-speech-server Container", "Docker container (--gpus all)", "GPU-capable local EN/DE/RU STT and TTS on port 7900; downloads models lazily into /data volume")
     }
 
     ContainerDb_Ext(workspace, "Project Workspace", "Host bind mount", "Project files edited by Pi")
@@ -126,7 +126,7 @@ C4Container
 C4Component
     title Level 3 — Components: Pi Sandbox Container (ghcr.io/zubtsov/my-pi:latest)
 
-    Container_Ext(gateway, "pi-web-voice Voice Gateway", "Host process :7860", "Reverse proxy and Voice Dock")
+    Container_Ext(gateway, "pi-web-voice Container", "Docker container :7860", "Reverse proxy and Voice Dock")
     Container_Ext(hostChrome, "Vanilla Windows Chrome", "Host chrome.exe :9222", "Visible host browser with custom --user-data-dir")
 
     Container_Boundary(piSandbox, "Pi Sandbox Container") {
@@ -167,15 +167,15 @@ C4Component
    sbx run ghcr.io/zubtsov/my-pi:latest .
    ```
 
-### Option 2: Full stack with Voice UI one-liner (`run.ps1`)
+### Option 2: Full stack with Voice UI one-liner (`run.ps1`) — Docker & Chrome only on host!
 
-Run the full public MIT stack (`ghcr.io/zubtsov/my-pi:latest` + vanilla host Chrome + `local-speech-server` + `pi-web-voice`) on Windows PowerShell with no git clone required:
+Run the full public MIT stack (`ghcr.io/zubtsov/my-pi:latest` + vanilla host Chrome + GPU-capable `ghcr.io/zubtsov/local-speech-server:latest` + `ghcr.io/zubtsov/pi-web-voice:latest`) on Windows PowerShell with **no git clone, Python, `uv`, or Node.js required on the host**:
 
 ```powershell
 irm https://raw.githubusercontent.com/zubtsov/docker-sbx-my-pi/main/run.ps1 | iex
 ```
 
-Pressing `Ctrl+C` or closing the PowerShell window automatically stops the sandbox (`sbx stop`), unpublishes its `pi-web` port mappings, and stops the profile's Chrome window and voice services until the next run. Sandbox and Chrome profile state (`<workspace>\.host-browser`) are preserved and restart automatically on the next launch.
+Voice models are not baked into the container images — they download lazily on first run into persistent Docker volumes (`my-pi-speech-data` and `my-pi-voice-data`). Pass `-NoGpu` to force CPU mode. Pressing `Ctrl+C` or closing the PowerShell window automatically stops the voice containers, stops the sandbox (`sbx stop`), unpublishes its `pi-web` port mappings, and stops the profile's Chrome window until the next run. Sandbox, Docker volumes, and Chrome profile state (`<workspace>\.host-browser`) are preserved and restart automatically on the next launch.
 
 ### Restarting host Chrome if you accidentally close it
 

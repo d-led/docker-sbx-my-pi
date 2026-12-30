@@ -1,10 +1,10 @@
-# Public MIT one-liner launcher for the composed my-pi bundle:
-#   * ghcr.io/zubtsov/my-pi:latest   (docker.io/sbx/pi + sbx-pi-web + in-sandbox chrome-devtools-mcp CDP wrapper)
-#   * Vanilla Windows Chrome         (visible host Chrome listening on CDP --remote-debugging-port=9222, no Python/Node needed on host for browsing)
-#   * zubtsov/local-speech-server    (local EN/DE/RU STT/TTS server on :7900, TinyASR auto-downloads verified DLL)
-#   * zubtsov/pi-web-voice           (Voice Dock reverse-proxy gateway on :7860 with --sandbox management)
+# Public MIT one-liner launcher for the composed my-pi bundle (host requires Docker & Chrome only):
+#   * ghcr.io/zubtsov/my-pi:latest               (docker.io/sbx/pi + sbx-pi-web + in-sandbox chrome-devtools-mcp CDP wrapper)
+#   * Vanilla Windows Chrome                     (visible host Chrome listening on CDP --remote-debugging-port=9222)
+#   * ghcr.io/zubtsov/local-speech-server:latest (GPU-capable Linux container on :7900; voice models downloaded lazily on first run)
+#   * ghcr.io/zubtsov/pi-web-voice:latest        (Voice Dock reverse-proxy gateway container on :7860)
 #
-# Run directly from Windows PowerShell (no git clone required):
+# Run directly from Windows PowerShell (no git clone, Python, uv, or Node.js required on host):
 #   irm https://raw.githubusercontent.com/zubtsov/docker-sbx-my-pi/main/run.ps1 | iex
 #
 param(
@@ -16,9 +16,12 @@ param(
     [int]$PiWebPort = 30141,
     [string]$SttModel = "tinyasr",
     [string]$TtsEngine = "piper",
+    [string]$SpeechImage = "ghcr.io/zubtsov/local-speech-server:latest",
+    [string]$VoiceImage = "ghcr.io/zubtsov/pi-web-voice:latest",
     [string]$Provider = "",
     [string]$Model = "",
     [string]$MetaApiKeyEnv = "",
+    [switch]$NoGpu,
     [switch]$NoOpen
 )
 
@@ -203,6 +206,66 @@ function Test-CdpEndpoint([int]$Port) {
     } catch {
         return $false
     }
+}
+
+function Get-FreeLoopbackPort([int]$PreferredPort = 0) {
+    if ($PreferredPort -ge 1 -and $PreferredPort -le 65535) {
+        try {
+            $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, $PreferredPort)
+            $listener.Start()
+            $listener.Stop()
+            return $PreferredPort
+        } catch {}
+    }
+    $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+    try {
+        $listener.Start()
+        return ([System.Net.IPEndPoint]$listener.LocalEndpoint).Port
+    } finally {
+        $listener.Stop()
+    }
+}
+
+function Invoke-NativeQuiet {
+    param(
+        [Parameter(Mandatory = $true)][string]$FilePath,
+        [string[]]$Arguments = @()
+    )
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & $FilePath @Arguments *> $null
+        return $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prev
+    }
+}
+
+function Test-HostNvidiaGpu {
+    $smi = Get-Command nvidia-smi -ErrorAction SilentlyContinue
+    if (-not $smi) { return $false }
+    try {
+        return ((Invoke-NativeQuiet -FilePath $smi.Source -Arguments @("--query-gpu=name", "--format=csv,noheader")) -eq 0)
+    } catch {
+        return $false
+    }
+}
+
+function Resolve-SandboxPiWebBin([string]$SandboxName) {
+    $check = 'if command -v pi-web >/dev/null 2>&1; then command -v pi-web; elif [ -x "$HOME/.pi-web-voice-pi-web/node_modules/.bin/pi-web" ]; then echo "$HOME/.pi-web-voice-pi-web/node_modules/.bin/pi-web"; fi'
+    $found = ((sbx exec --no-progress $SandboxName bash -lc $check) | Where-Object { $_ -and $_.Trim() } | Select-Object -First 1)
+    if ($LASTEXITCODE -eq 0 -and $found) {
+        return $found.Trim()
+    }
+    Write-Host "Installing @agegr/pi-web inside sandbox '$SandboxName' (first run only)..."
+    $install = 'mkdir -p "$HOME/.pi-web-voice-pi-web" && npm install --no-audit --no-fund --prefix "$HOME/.pi-web-voice-pi-web" @agegr/pi-web && echo "$HOME/.pi-web-voice-pi-web/node_modules/.bin/pi-web"'
+    $out = sbx exec --no-progress $SandboxName bash -lc $install
+    if ($LASTEXITCODE -ne 0) {
+        throw "Could not install @agegr/pi-web inside sandbox '$SandboxName'."
+    }
+    $resolved = ($out | Where-Object { $_ -and $_.Trim().EndsWith("/pi-web") } | Select-Object -Last 1)
+    if ($resolved) { return $resolved.Trim() }
+    return "/home/agent/.pi-web-voice-pi-web/node_modules/.bin/pi-web"
 }
 
 function Ensure-SandboxHostBrowserMcp(
@@ -448,57 +511,16 @@ function Stop-ProfileChromeProcesses([string]$BrowserDataDir) {
     }
 }
 
-function Stop-MatchingOrphanProcesses($State) {
-    if (-not $State.startedAtUtc) { return }
+function Stop-VoiceContainers($State) {
+    $dockerExe = if ($State.dockerPath -and (Test-Path -LiteralPath ([string]$State.dockerPath))) { [string]$State.dockerPath } else { "docker" }
+    $names = @()
+    if ($State.containers) {
+        $names = @($State.containers | ForEach-Object { [string]$_ } | Where-Object { $_ } | Select-Object -Unique)
+    }
+    if ($names.Count -eq 0) { return }
     try {
-        $startedUtc = ([DateTimeOffset]::Parse([string]$State.startedAtUtc)).UtcDateTime.AddSeconds(-2)
-    } catch {
-        return
-    }
-    $targetBrowserDir = Normalize-FsPath ([string]$State.browserDataDir)
-    $browserPort = [int]$State.browserPort
-    $speechPort = [int]$State.speechPort
-    $uiPort = [int]$State.uiPort
-    $sandboxName = [string]$State.sandbox
-    $allowedNames = @(
-        "uvx.exe", "uv.exe", "python.exe",
-        "local-speech-server.exe", "pi-web-voice.exe"
-    )
-    try {
-        $procs = @(Get-CimInstance Win32_Process -ErrorAction Stop)
-    } catch {
-        return
-    }
-    $targetPids = New-Object System.Collections.Generic.HashSet[int]
-    foreach ($proc in $procs) {
-        $procId = [int]$proc.ProcessId
-        if ($procId -eq $PID) { continue }
-        $name = ([string]$proc.Name).ToLowerInvariant()
-        if ($allowedNames -notcontains $name) { continue }
-        if (-not $proc.CreationDate) { continue }
-        try {
-            $createdUtc = ([DateTime]$proc.CreationDate).ToUniversalTime()
-        } catch {
-            continue
-        }
-        if ($createdUtc -lt $startedUtc) { continue }
-        $cmd = [string]$proc.CommandLine
-        if (-not $cmd) { continue }
-
-        $isSpeech = ($cmd -match '(?i)local-speech-server') -and
-                    ($cmd -match "(?i)--port\s+$speechPort(?:\s|$)")
-        $isGateway = ($cmd -match '(?i)pi-web-voice') -and
-                     ($cmd -match "(?i)--sandbox\s+(['""]?)$([regex]::Escape($sandboxName))\1(?:\s|$)") -and
-                     ($cmd -match "(?i)--port\s+$uiPort(?:\s|$)")
-        if ($isSpeech -or $isGateway) {
-            $null = $targetPids.Add($procId)
-        }
-    }
-    foreach ($id in $targetPids) {
-        if (Test-ProcessAlive -ProcId $id) {
-            Stop-ProcessTree -ProcId $id -Force
-        }
-    }
+        & $dockerExe rm -f @names 2>$null | Out-Null
+    } catch {}
 }
 
 $isWatchdog = ($WatchPid -gt 0)
@@ -553,8 +575,10 @@ try {
     }
 
     if (-not $isWatchdog) {
-        Write-Host "Stopping host-side services and sandbox '$sandboxName'..."
+        Write-Host "Stopping voice containers, Chrome, and sandbox '$sandboxName'..."
     }
+
+    Stop-VoiceContainers -State $state
 
     $remaining = @()
     if ($childPids.Count -gt 0) {
@@ -564,7 +588,6 @@ try {
         }
     }
 
-    Stop-MatchingOrphanProcesses -State $state
     Stop-ProfileChromeProcesses -BrowserDataDir ([string]$state.browserDataDir)
 
     if ($sandboxName) {
@@ -650,10 +673,11 @@ function Start-CleanupWatchdog {
     return [System.Diagnostics.Process]::Start($psi)
 }
 
-if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {
-    Write-Host "Installing uv (astral-sh.uv) via winget..."
-    winget install --id astral-sh.uv -e --accept-package-agreements --accept-source-agreements
-    Refresh-SessionPath
+if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
+    throw "Docker CLI ('docker') was not found on PATH. Install Docker Desktop first."
+}
+if ((Invoke-NativeQuiet -FilePath "docker" -Arguments @("info")) -ne 0) {
+    throw "Docker daemon is not responding. Start Docker Desktop and retry."
 }
 if (-not (Get-Command sbx -ErrorAction SilentlyContinue)) {
     Write-Host "Installing Docker Sandboxes CLI (Docker.sbx) via winget..."
@@ -729,9 +753,16 @@ foreach ($policyTarget in @("localhost:$BrowserPort", "registry.npmjs.org")) {
 
 Ensure-SandboxHostBrowserMcp -SandboxName $Sandbox -CdpPort $BrowserPort
 
-$uvxExe = (Get-Command uvx).Source
+$dockerExe = (Get-Command docker).Source
 $sbxExe = (Get-Command sbx).Source
 $chromeExe = Find-ChromeExecutable
+
+$safeSlug = ($Sandbox.ToLowerInvariant() -replace '[^a-z0-9_.-]', '-')
+$voiceNet = "my-pi-voice"
+$speechContainer = "my-pi-speech-$safeSlug"
+$voiceContainer = "my-pi-voice-$safeSlug"
+$speechVolume = "my-pi-speech-data"
+$voiceVolume = "my-pi-voice-data"
 
 $browserDataDir = (Join-Path $targetWs ".host-browser").TrimEnd('\', '/')
 $runId = [guid]::NewGuid().ToString("N")
@@ -753,6 +784,8 @@ $sessionState = [ordered]@{
     uiPort         = $UiPort
     browserDataDir = $browserDataDir
     sbxPath        = $sbxExe
+    dockerPath     = $dockerExe
+    containers     = @($speechContainer, $voiceContainer)
     startedAtUtc   = ""
     childPids      = @()
 }
@@ -783,16 +816,18 @@ try {
         $uiUrl = "$uiUrl/?cwd=$([uri]::EscapeDataString($sandboxCwd))"
     }
 
-    # Ensure default Piper voices exist and install optional TTS extras (Kartoffel Nano)
-    # so switching engines in Host & Voice settings works without missing-module warnings.
-    $speechServerSpec = "local-speech-server[all-tts] @ git+https://github.com/zubtsov/local-speech-server.git"
-    Write-Host "Ensuring default EN/DE/RU Piper voices..."
-    & $uvxExe --python 3.14 --from $speechServerSpec local-speech-download-voices
+    # Ensure Docker bridge network for the voice containers exists and remove any stale containers.
+    if ((Invoke-NativeQuiet -FilePath $dockerExe -Arguments @("network", "inspect", $voiceNet)) -ne 0) {
+        if ((Invoke-NativeQuiet -FilePath $dockerExe -Arguments @("network", "create", $voiceNet)) -ne 0) {
+            throw "Could not create Docker network '$voiceNet'."
+        }
+    }
+    $null = Invoke-NativeQuiet -FilePath $dockerExe -Arguments @("rm", "-f", $speechContainer, $voiceContainer)
 
-    # Launch vanilla Windows Chrome (CDP-only, no Python/Node host bridge needed), local-speech-server, and pi-web-voice.
     $sessionState.startedAtUtc = [DateTimeOffset]::UtcNow.ToString("o")
     Save-SessionState -StateFile $stateFile -State $sessionState
 
+    # 1. Start vanilla host Chrome with CDP (no Python/uv/Node needed on host).
     if (-not (Test-CdpEndpoint -Port $BrowserPort)) {
         New-Item -ItemType Directory -Path $browserDataDir -Force | Out-Null
         foreach ($lockName in @("DevToolsActivePort", "SingletonLock", "SingletonCookie", "SingletonSocket", "lockfile")) {
@@ -816,34 +851,86 @@ try {
         Write-Host "Host Chrome CDP already listening on http://127.0.0.1:$BrowserPort."
     }
 
-    Write-Host "Starting local-speech-server on http://127.0.0.1:$SpeechPort (STT=$SttModel, TTS=$TtsEngine)..."
-    $speechProc = Start-Process -FilePath $uvxExe -ArgumentList @(
-        "--python", "3.14", "--from", "`"$speechServerSpec`"",
-        "local-speech-server", "--port", "$SpeechPort", "--stt-model", $SttModel, "--tts-engine", $TtsEngine
-    ) -NoNewWindow -PassThru
-    $null = $speechProc.Handle
-    $children += $speechProc
-    $sessionState.childPids = @($children | ForEach-Object { [int]$_.Id })
-    Save-SessionState -StateFile $stateFile -State $sessionState
-
-    if (-not $NoOpen) {
-        Start-Process $uiUrl
-    }
-    Write-Host "Starting pi-web-voice gateway for sandbox '$Sandbox' on $uiUrl (Ctrl+C or close window to stop)..."
-    $piWebProc = Start-Process -FilePath $uvxExe -ArgumentList @(
-        "--python", "3.14", "--from", "git+https://github.com/zubtsov/pi-web-voice.git",
-        "pi-web-voice",
-        "--sandbox", "`"$Sandbox`"",
-        "--sandbox-port", "$PiWebPort",
-        "--speech-server-url", "http://127.0.0.1:$SpeechPort",
-        "--port", "$UiPort"
+    # 2. Start @agegr/pi-web inside the sandbox and publish its port to host loopback.
+    $piWebBin = Resolve-SandboxPiWebBin -SandboxName $Sandbox
+    $null = Invoke-NativeQuiet -FilePath $sbxExe -Arguments @("exec", "--no-progress", $Sandbox, $piWebBin, "stop", "--port", "$PiWebPort")
+    $piWebHostPort = Get-FreeLoopbackPort -PreferredPort $PiWebPort
+    Write-Host "Starting pi-web inside sandbox '$Sandbox' (127.0.0.1:$piWebHostPort -> sandbox:$PiWebPort)..."
+    $piWebProc = Start-Process -FilePath $sbxExe -ArgumentList @(
+        "exec", "--no-progress", $Sandbox,
+        "env",
+        "PI_WEB_HOSTNAME=0.0.0.0",
+        "PORT=$PiWebPort",
+        "PI_WEB_NO_OPEN=1",
+        "PI_WEB_SKIP_VERSION_CHECK=1",
+        "PI_WEB_ALLOWED_HOSTS=127.0.0.1,localhost,host.docker.internal",
+        "PI_WEB_APP_NAME=Pi Web Voice",
+        $piWebBin, "--port", "$PiWebPort", "--hostname", "0.0.0.0", "--no-open"
     ) -NoNewWindow -PassThru
     $null = $piWebProc.Handle
     $children += $piWebProc
     $sessionState.childPids = @($children | ForEach-Object { [int]$_.Id })
     Save-SessionState -StateFile $stateFile -State $sessionState
 
-    while (-not $piWebProc.HasExited) {
+    & $sbxExe port publish $Sandbox "${piWebHostPort}:${PiWebPort}/tcp4" | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "Could not publish sandbox port ${piWebHostPort}:${PiWebPort}/tcp4 for '$Sandbox'."
+    }
+
+    # 3. Start local-speech-server container (GPU-accelerated when available; voice models download lazily into volume).
+    $useGpu = (-not $NoGpu) -and (Test-HostNvidiaGpu)
+    $speechBaseArgs = @(
+        "run", "-d", "--rm",
+        "--name", $speechContainer,
+        "--network", $voiceNet,
+        "-p", "127.0.0.1:${SpeechPort}:7900",
+        "-v", "${speechVolume}:/data"
+    )
+    $speechTailArgs = @(
+        $SpeechImage,
+        "--stt-model", $SttModel,
+        "--tts-engine", $TtsEngine
+    )
+    $speechStarted = $false
+    if ($useGpu) {
+        Write-Host "Starting local-speech-server container on http://127.0.0.1:$SpeechPort with host GPU (STT=$SttModel, TTS=$TtsEngine)..."
+        if ((Invoke-NativeQuiet -FilePath $dockerExe -Arguments ($speechBaseArgs + @("--gpus", "all") + $speechTailArgs)) -eq 0) {
+            $speechStarted = $true
+        } else {
+            Write-Warning "GPU passthrough failed; retrying local-speech-server container on CPU."
+            $null = Invoke-NativeQuiet -FilePath $dockerExe -Arguments @("rm", "-f", $speechContainer)
+        }
+    }
+    if (-not $speechStarted) {
+        Write-Host "Starting local-speech-server container on http://127.0.0.1:$SpeechPort on CPU (STT=$SttModel, TTS=$TtsEngine)..."
+        if ((Invoke-NativeQuiet -FilePath $dockerExe -Arguments ($speechBaseArgs + $speechTailArgs)) -ne 0) {
+            throw "Could not start local-speech-server container ($SpeechImage)."
+        }
+    }
+
+    # 4. Start pi-web-voice gateway container connected to local-speech-server and host-published pi-web.
+    if (-not $NoOpen) {
+        Start-Process $uiUrl
+    }
+    Write-Host "Starting pi-web-voice container for sandbox '$Sandbox' on $uiUrl (Ctrl+C or close window to stop)..."
+    $voiceProc = Start-Process -FilePath $dockerExe -ArgumentList @(
+        "run", "--rm",
+        "--name", $voiceContainer,
+        "--network", $voiceNet,
+        "--add-host=host.docker.internal:host-gateway",
+        "-p", "127.0.0.1:${UiPort}:7860",
+        "-v", "${voiceVolume}:/data",
+        $VoiceImage,
+        "--pi-web-url", "http://host.docker.internal:$piWebHostPort",
+        "--sandbox-label", $Sandbox,
+        "--speech-server-url", "http://${speechContainer}:7900"
+    ) -NoNewWindow -PassThru
+    $null = $voiceProc.Handle
+    $children += $voiceProc
+    $sessionState.childPids = @($children | ForEach-Object { [int]$_.Id })
+    Save-SessionState -StateFile $stateFile -State $sessionState
+
+    while (-not $voiceProc.HasExited) {
         Start-Sleep -Milliseconds 200
     }
 } finally {
