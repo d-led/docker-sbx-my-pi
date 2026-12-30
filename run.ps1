@@ -279,10 +279,32 @@ if (fs.existsSync(agentsPath)) {
 }
 process.stdout.write(changed ? "migrated\n" : "ok\n");
 "@ -replace "`r`n", "`n"
-    $scriptB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($nodeScript))
-    $out = sbx exec --no-progress $SandboxName bash -lc "echo $scriptB64 | base64 -d | node"
-    if ($LASTEXITCODE -eq 0 -and ((($out -join "").Trim()) -eq "migrated")) {
-        Write-Host "Migrated existing sandbox '$SandboxName' to in-sandbox stdio host-browser CDP MCP (port $CdpPort)."
+    $sbxExe = (Get-Command sbx).Source
+    $safeSandbox = $SandboxName.Replace('"', '\"')
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $sbxExe
+    $psi.Arguments = "exec -i --no-progress `"$safeSandbox`" bash -lc `"node`""
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    try {
+        $scriptBytes = [System.Text.Encoding]::UTF8.GetBytes($nodeScript)
+        $proc.StandardInput.BaseStream.Write($scriptBytes, 0, $scriptBytes.Length)
+        $proc.StandardInput.BaseStream.Flush()
+        $proc.StandardInput.BaseStream.Close()
+        $errTask = $proc.StandardError.ReadToEndAsync()
+        $out = $proc.StandardOutput.ReadToEnd()
+        $err = $errTask.GetAwaiter().GetResult()
+        $proc.WaitForExit()
+        if ($proc.ExitCode -ne 0) {
+            Write-Warning "Could not migrate sandbox '$SandboxName' to stdio host-browser CDP MCP (exit $($proc.ExitCode)): $($err.Trim())"
+        } elseif ($out.Trim() -eq "migrated") {
+            Write-Host "Migrated existing sandbox '$SandboxName' to in-sandbox stdio host-browser CDP MCP (port $CdpPort)."
+        }
+    } finally {
+        $proc.Dispose()
     }
 }
 
