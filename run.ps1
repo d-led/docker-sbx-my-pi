@@ -1,6 +1,6 @@
 # Public MIT one-liner launcher for the composed my-pi bundle:
-#   * ghcr.io/zubtsov/my-pi:latest   (docker.io/sbx/pi + sbx-pi-web + sbx-host-browser)
-#   * zubtsov/host-browser-mcp       (visible host Chrome BiDi MCP on :8765)
+#   * ghcr.io/zubtsov/my-pi:latest   (docker.io/sbx/pi + sbx-pi-web + host-browser kit capabilities)
+#   * host_browser_proxy.py          (visible vanilla host Chrome CDP + chrome-devtools-mcp proxy on :8765)
 #   * zubtsov/local-speech-server    (local EN/DE/RU STT/TTS server on :7900, TinyASR auto-downloads verified DLL)
 #   * zubtsov/pi-web-voice           (Voice Dock reverse-proxy gateway on :7860 with --sandbox management)
 #
@@ -329,8 +329,8 @@ function Stop-MatchingOrphanProcesses($State) {
     $uiPort = [int]$State.uiPort
     $sandboxName = [string]$State.sandbox
     $allowedNames = @(
-        "uvx.exe", "uv.exe", "python.exe",
-        "host-browser-mcp.exe", "local-speech-server.exe", "pi-web-voice.exe"
+        "uvx.exe", "uv.exe", "python.exe", "node.exe",
+        "local-speech-server.exe", "pi-web-voice.exe"
     )
     try {
         $procs = @(Get-CimInstance Win32_Process -ErrorAction Stop)
@@ -353,7 +353,7 @@ function Stop-MatchingOrphanProcesses($State) {
         $cmd = [string]$proc.CommandLine
         if (-not $cmd) { continue }
 
-        $isBrowser = ($cmd -match '(?i)host-browser-mcp') -and
+        $isBrowser = ($cmd -match '(?i)host_browser_proxy\.py') -and
                      ($cmd -match "(?i)--port\s+$browserPort(?:\s|$)")
         if ($isBrowser -and $targetBrowserDir) {
             $cmdBrowserDir = Get-UserDataDirFromCmdLine $cmd
@@ -361,12 +361,15 @@ function Stop-MatchingOrphanProcesses($State) {
                 $isBrowser = [string]::Equals((Normalize-FsPath $cmdBrowserDir), $targetBrowserDir, [System.StringComparison]::OrdinalIgnoreCase)
             }
         }
+        $isDevtoolsMcp = ($name -eq "node.exe") -and
+                         ($cmd -match '(?i)chrome-devtools-mcp') -and
+                         ($targetBrowserDir -and $cmd.IndexOf($targetBrowserDir, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)
         $isSpeech = ($cmd -match '(?i)local-speech-server') -and
                     ($cmd -match "(?i)--port\s+$speechPort(?:\s|$)")
         $isGateway = ($cmd -match '(?i)pi-web-voice') -and
                      ($cmd -match "(?i)--sandbox\s+(['""]?)$([regex]::Escape($sandboxName))\1(?:\s|$)") -and
                      ($cmd -match "(?i)--port\s+$uiPort(?:\s|$)")
-        if ($isBrowser -or $isSpeech -or $isGateway) {
+        if ($isBrowser -or $isDevtoolsMcp -or $isSpeech -or $isGateway) {
             $null = $targetPids.Add($procId)
         }
     }
@@ -531,6 +534,11 @@ if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {
     winget install --id astral-sh.uv -e --accept-package-agreements --accept-source-agreements
     Refresh-SessionPath
 }
+if (-not (Get-Command npx -ErrorAction SilentlyContinue)) {
+    Write-Host "Installing Node.js LTS (OpenJS.NodeJS.LTS) via winget for chrome-devtools-mcp..."
+    winget install --id OpenJS.NodeJS.LTS -e --accept-package-agreements --accept-source-agreements
+    Refresh-SessionPath
+}
 if (-not (Get-Command sbx -ErrorAction SilentlyContinue)) {
     Write-Host "Installing Docker Sandboxes CLI (Docker.sbx) via winget..."
     winget install -h Docker.sbx --accept-package-agreements --accept-source-agreements
@@ -602,6 +610,7 @@ if ($LASTEXITCODE -ne 0) {
     }
 }
 
+$uvExe = (Get-Command uv).Source
 $uvxExe = (Get-Command uvx).Source
 $sbxExe = (Get-Command sbx).Source
 
@@ -613,6 +622,15 @@ $cleanupScript = Join-Path $runDir "cleanup.ps1"
 $stateFile = Join-Path $runDir "state.json"
 $doneFile = Join-Path $runDir "done"
 [System.IO.File]::WriteAllText($cleanupScript, (Get-CleanupScriptText), [System.Text.Encoding]::UTF8)
+
+$localProxyScript = if ($PSScriptRoot) { Join-Path $PSScriptRoot "host_browser_proxy.py" } else { "" }
+if ($localProxyScript -and (Test-Path -LiteralPath $localProxyScript)) {
+    $browserProxyScript = $localProxyScript
+} else {
+    $browserProxyScript = Join-Path $runDir "host_browser_proxy.py"
+    Write-Host "Fetching host_browser_proxy.py..."
+    Invoke-WebRequest -UseBasicParsing -Uri "https://raw.githubusercontent.com/zubtsov/docker-sbx-my-pi/main/host_browser_proxy.py" -OutFile $browserProxyScript
+}
 
 $sessionState = [ordered]@{
     runId          = $runId
@@ -661,14 +679,14 @@ try {
     Write-Host "Ensuring default EN/DE/RU Piper voices..."
     & $uvxExe --python 3.14 --from $speechServerSpec local-speech-download-voices
 
-    # Launch host-browser-mcp, local-speech-server, and pi-web-voice (--sandbox manages pi-web & port publishing).
+    # Launch host_browser_proxy.py (vanilla Chrome CDP + chrome-devtools-mcp), local-speech-server, and pi-web-voice (--sandbox manages pi-web & port publishing).
     $sessionState.startedAtUtc = [DateTimeOffset]::UtcNow.ToString("o")
     Save-SessionState -StateFile $stateFile -State $sessionState
 
-    Write-Host "Starting host-browser-mcp on http://127.0.0.1:$BrowserPort/mcp (state: $browserDataDir) ..."
-    $browserProc = Start-Process -FilePath $uvxExe -ArgumentList @(
-        "--python", "3.14", "--from", "git+https://github.com/zubtsov/host-browser-mcp.git",
-        "host-browser-mcp", "--port", "$BrowserPort", "--user-data-dir", "`"$browserDataDir`""
+    Write-Host "Starting host browser proxy (chrome-devtools-mcp + vanilla Chrome) on http://127.0.0.1:$BrowserPort/mcp (state: $browserDataDir) ..."
+    $browserProc = Start-Process -FilePath $uvExe -ArgumentList @(
+        "run", "--python", "3.14", "--script", "`"$browserProxyScript`"",
+        "--port", "$BrowserPort", "--user-data-dir", "`"$browserDataDir`""
     ) -NoNewWindow -PassThru
     $null = $browserProc.Handle
     $children += $browserProc
