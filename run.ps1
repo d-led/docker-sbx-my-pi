@@ -14,6 +14,8 @@ param(
     [int]$SpeechPort = 7900,
     [int]$BrowserPort = 9222,
     [int]$PiWebPort = 30141,
+    [double]$JsWaitTimeout = 5.0,
+    [double]$JsWaitQuiet = 0.8,
     [string]$SttModel = "tinyasr",
     [string]$TtsEngine = "piper",
     [string]$SpeechImage = "ghcr.io/zubtsov/local-speech-server:latest",
@@ -420,7 +422,9 @@ function Resolve-SandboxPiWebBin([string]$SandboxName) {
 
 function Ensure-SandboxHostBrowserMcp(
     [string]$SandboxName,
-    [int]$CdpPort
+    [int]$CdpPort,
+    [double]$JsWaitTimeoutSec = 5.0,
+    [double]$JsWaitQuietSec = 0.8
 ) {
     $localMjs = if ($PSScriptRoot) { Join-Path $PSScriptRoot "host-browser-cdp-mcp.mjs" } else { "" }
     $mjsBytes = $null
@@ -436,6 +440,9 @@ function Ensure-SandboxHostBrowserMcp(
         }
     }
     $mjsB64 = [Convert]::ToBase64String($mjsBytes)
+    $invCulture = [System.Globalization.CultureInfo]::InvariantCulture
+    $jsTimeoutStr = $JsWaitTimeoutSec.ToString("0.###", $invCulture)
+    $jsQuietStr = $JsWaitQuietSec.ToString("0.###", $invCulture)
     $nodeScript = @"
 const fs = require("fs");
 const path = require("path");
@@ -445,11 +452,16 @@ const wrapperPath = path.join(home, ".local", "bin", "host-browser-cdp-mcp.mjs")
 const mcpPath = path.join(home, ".pi", "agent", "mcp.json");
 const agentsPath = path.join(home, ".pi", "agent", "AGENTS.md");
 const cdpPort = "$CdpPort";
+const jsWaitTimeout = "$jsTimeoutStr";
+const jsWaitQuiet = "$jsQuietStr";
 
 let changed = false;
-if (!fs.existsSync(wrapperPath)) {
+const desiredWrapper = Buffer.from("$mjsB64", "base64");
+let existingWrapper = null;
+try { existingWrapper = fs.readFileSync(wrapperPath); } catch {}
+if (!existingWrapper || !existingWrapper.equals(desiredWrapper)) {
   fs.mkdirSync(path.dirname(wrapperPath), { recursive: true });
-  fs.writeFileSync(wrapperPath, Buffer.from("$mjsB64", "base64"));
+  fs.writeFileSync(wrapperPath, desiredWrapper);
   fs.chmodSync(wrapperPath, 0o755);
   changed = true;
 }
@@ -460,9 +472,18 @@ try { data = JSON.parse(fs.readFileSync(mcpPath, "utf8")); } catch {}
 if (!data || typeof data !== "object") data = {};
 if (!data.mcpServers || typeof data.mcpServers !== "object") data.mcpServers = {};
 const cur = data.mcpServers["host-browser"];
-const desiredArgs = [wrapperPath, "--host-cdp-port", cdpPort, "--click-delay-min", "1.0", "--click-delay-max", "2.0"];
+const desiredArgs = [
+  wrapperPath,
+  "--host-cdp-port", cdpPort,
+  "--click-delay-min", "1.0",
+  "--click-delay-max", "2.0",
+  "--js-wait-timeout", jsWaitTimeout,
+  "--js-wait-quiet", jsWaitQuiet
+];
 const isCurrent = cur && cur.type === "stdio" && cur.command === "node" &&
-  Array.isArray(cur.args) && cur.args.includes(wrapperPath) && cur.args.includes(cdpPort);
+  Array.isArray(cur.args) &&
+  cur.args.length === desiredArgs.length &&
+  cur.args.every((v, idx) => v === desiredArgs[idx]);
 if (!isCurrent) {
   data.mcpServers["host-browser"] = {
     type: "stdio",
@@ -1083,7 +1104,14 @@ if (-not $sandboxEntry) {
     if (-not $hasAnthropicSecret -or ($resolvedProvider -and $resolvedProvider -ne "anthropic")) {
         $createArgs += "--no-input"
     }
-    $createArgs += @("--name", $Sandbox, "--kit-arg", "host_browser_port=$BrowserPort", "ghcr.io/zubtsov/my-pi:latest", $targetWs)
+    $invCulture = [System.Globalization.CultureInfo]::InvariantCulture
+    $createArgs += @(
+        "--name", $Sandbox,
+        "--kit-arg", "host_browser_port=$BrowserPort",
+        "--kit-arg", "js_wait_timeout=$($JsWaitTimeout.ToString('0.###', $invCulture))",
+        "--kit-arg", "js_wait_quiet=$($JsWaitQuiet.ToString('0.###', $invCulture))",
+        "ghcr.io/zubtsov/my-pi:latest", $targetWs
+    )
     & sbx @createArgs
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     sbx policy allow network --sandbox $Sandbox --protocol tcp,udp "**" | Out-Null
@@ -1111,7 +1139,7 @@ foreach ($policyTarget in @("localhost:$BrowserPort", "registry.npmjs.org")) {
     }
 }
 
-Ensure-SandboxHostBrowserMcp -SandboxName $Sandbox -CdpPort $BrowserPort
+Ensure-SandboxHostBrowserMcp -SandboxName $Sandbox -CdpPort $BrowserPort -JsWaitTimeoutSec $JsWaitTimeout -JsWaitQuietSec $JsWaitQuiet
 
 $dockerExe = (Get-Command docker).Source
 $sbxExe = (Get-Command sbx).Source

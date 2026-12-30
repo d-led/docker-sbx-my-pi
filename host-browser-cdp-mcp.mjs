@@ -15,24 +15,32 @@
  *     over stdio.
  *  3. Intercepts MCP JSON-RPC tools/call messages to enforce configurable random
  *     per-origin (shared across tabs, falling back to pageId) click/navigation delays.
+ *  4. Waits by default (with a configurable predefined timeout) for client-side JS,
+ *     async resources, and streaming widgets (e.g. Google AI Overview / SPAs) to settle
+ *     after navigations and page-mutating interactions before returning to the agent.
  */
 
 import { spawn } from "node:child_process";
 import http from "node:http";
 import net from "node:net";
+import path from "node:path";
 import readline from "node:readline";
+import { pathToFileURL } from "node:url";
 
 const CLICK_TOOLS = new Set(["click", "click_at"]);
 const NAV_TOOLS = new Set(["navigate_page", "new_page"]);
 const RATE_LIMITED_TOOLS = new Set([...CLICK_TOOLS, ...NAV_TOOLS]);
+const JS_SETTLE_TOOLS = new Set(["navigate_page", "new_page", "click", "click_at", "press_key", "fill_form"]);
 const PAGE_LINE_RE = /^\s*(\d+):\s+(\S+?)(\s+\[selected\])?\s*$/;
 
-function parseArgs(argv) {
+export function parseArgs(argv) {
   const cfg = {
     hostCdpHost: process.env.HOST_BROWSER_CDP_HOST || "host.docker.internal",
     hostCdpPort: Number(process.env.HOST_BROWSER_CDP_PORT || process.env.HOST_BROWSER_PORT || 9222),
     clickDelayMin: Number(process.env.HOST_BROWSER_CLICK_DELAY_MIN ?? 1.0),
     clickDelayMax: Number(process.env.HOST_BROWSER_CLICK_DELAY_MAX ?? 2.0),
+    jsWaitTimeout: Number(process.env.HOST_BROWSER_JS_WAIT_TIMEOUT ?? 5.0),
+    jsWaitQuiet: Number(process.env.HOST_BROWSER_JS_WAIT_QUIET ?? 0.8),
     packageSpec: process.env.CHROME_DEVTOOLS_MCP_PACKAGE || "chrome-devtools-mcp@latest",
   };
   for (let i = 0; i < argv.length; i++) {
@@ -45,6 +53,8 @@ function parseArgs(argv) {
     else if (a === "--host-cdp-port") cfg.hostCdpPort = Number(next());
     else if (a === "--click-delay-min") cfg.clickDelayMin = Number(next());
     else if (a === "--click-delay-max") cfg.clickDelayMax = Number(next());
+    else if (a === "--js-wait-timeout") cfg.jsWaitTimeout = Number(next());
+    else if (a === "--js-wait-quiet") cfg.jsWaitQuiet = Number(next());
     else if (a === "--package") cfg.packageSpec = next();
   }
   if (!Number.isInteger(cfg.hostCdpPort) || cfg.hostCdpPort < 1 || cfg.hostCdpPort > 65535) {
@@ -55,6 +65,12 @@ function parseArgs(argv) {
   }
   if (!Number.isFinite(cfg.clickDelayMax) || cfg.clickDelayMax < cfg.clickDelayMin) {
     throw new Error(`Invalid --click-delay-max: ${cfg.clickDelayMax}`);
+  }
+  if (!Number.isFinite(cfg.jsWaitTimeout) || cfg.jsWaitTimeout < 0) {
+    throw new Error(`Invalid --js-wait-timeout: ${cfg.jsWaitTimeout}`);
+  }
+  if (!Number.isFinite(cfg.jsWaitQuiet) || cfg.jsWaitQuiet < 0) {
+    throw new Error(`Invalid --js-wait-quiet: ${cfg.jsWaitQuiet}`);
   }
   return cfg;
 }
@@ -74,6 +90,106 @@ function siteKeyFromUrl(rawUrl, pageId = null) {
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export function shouldWaitForJsSettle(name, args, result, cfg) {
+  if (!cfg || !(cfg.jsWaitTimeout > 0)) return false;
+  if (!JS_SETTLE_TOOLS.has(name)) return false;
+  if (!result || result.isError) return false;
+  if (name === "press_key") {
+    const key = String(args?.key || "").toLowerCase();
+    return key.includes("enter");
+  }
+  if (name === "new_page" || name === "navigate_page") {
+    const rawUrl = String(args?.url || "").trim().toLowerCase();
+    if (rawUrl && (rawUrl === "about:blank" || rawUrl.startsWith("chrome://"))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function buildJsSettleFunction(maxWaitMs, quietMs) {
+  const safeMax = Math.max(100, Math.round(maxWaitMs));
+  const safeQuiet = Math.max(50, Math.min(safeMax, Math.round(quietMs)));
+  return `async () => {
+  const maxWaitMs = ${safeMax};
+  const quietMs = ${safeQuiet};
+  const start = Date.now();
+  const deadline = start + maxWaitMs;
+  const isBusy = () => {
+    if (document.readyState !== "complete") return true;
+    const nodes = document.querySelectorAll('[aria-busy="true"], [role="progressbar"]');
+    for (const el of nodes) {
+      const r = el.getBoundingClientRect && el.getBoundingClientRect();
+      if (r && r.width > 0 && r.height > 0) return true;
+    }
+    return false;
+  };
+  return await new Promise((resolve) => {
+    let settled = false;
+    let lastActivity = Date.now();
+    let lastResCount =
+      typeof performance !== "undefined" && typeof performance.getEntriesByType === "function"
+        ? performance.getEntriesByType("resource").length
+        : 0;
+    let obs = null;
+    let pollTimer = null;
+    let hardTimer = null;
+    const finish = (reason) => {
+      if (settled) return;
+      settled = true;
+      try { if (obs) obs.disconnect(); } catch {}
+      if (pollTimer) clearInterval(pollTimer);
+      if (hardTimer) clearTimeout(hardTimer);
+      resolve({ reason, waitedMs: Date.now() - start });
+    };
+    const bump = () => { lastActivity = Date.now(); };
+    try {
+      if (typeof MutationObserver === "function" && document.documentElement) {
+        obs = new MutationObserver((records) => {
+          for (const rec of records) {
+            if (rec.type === "characterData" || (rec.addedNodes && rec.addedNodes.length > 0)) {
+              bump();
+              return;
+            }
+          }
+        });
+        obs.observe(document.documentElement, { childList: true, characterData: true, subtree: true });
+      }
+    } catch {}
+    try { window.addEventListener("load", bump, { once: true }); } catch {}
+    hardTimer = setTimeout(() => finish("timeout"), maxWaitMs);
+    pollTimer = setInterval(() => {
+      const now = Date.now();
+      if (now >= deadline) return finish("timeout");
+      if (typeof performance !== "undefined" && typeof performance.getEntriesByType === "function") {
+        const resCount = performance.getEntriesByType("resource").length;
+        if (resCount !== lastResCount) {
+          lastResCount = resCount;
+          bump();
+        }
+      }
+      if (isBusy()) {
+        bump();
+        return;
+      }
+      if (now - lastActivity >= quietMs) {
+        finish("quiet");
+      }
+    }, 100);
+  });
+}`;
+}
+
+function isNavigationContextError(msg) {
+  const errText =
+    (msg?.error?.message || "") +
+    " " +
+    (Array.isArray(msg?.result?.content)
+      ? msg.result.content.map((c) => c?.text || "").join(" ")
+      : "");
+  return /execution context was destroyed|cannot find context|frame was detached|navigating/i.test(errText);
 }
 
 /**
@@ -260,7 +376,7 @@ function startCdpShim(hostCdpHost, hostCdpPort) {
   });
 }
 
-class ClickPacer {
+export class ClickPacer {
   constructor(minSeconds, maxSeconds) {
     this.minMs = minSeconds * 1000;
     this.maxMs = maxSeconds * 1000;
@@ -419,25 +535,88 @@ async function main() {
     }
   );
 
-  // Track pending tools/call requests by JSON-RPC id so we update pacer state on response.
+  // Track pending user tools/call requests and internal JS-settle probes by JSON-RPC id.
   const pendingCalls = new Map();
+  const internalCalls = new Map();
+  let internalSeq = 0;
+
+  function sendInternalToolCall(name, args, hardTimeoutMs) {
+    return new Promise((resolve) => {
+      const id = `__hb_internal_${++internalSeq}`;
+      const timer = setTimeout(() => {
+        if (internalCalls.delete(id)) resolve(null);
+      }, hardTimeoutMs);
+      internalCalls.set(id, (msg) => {
+        clearTimeout(timer);
+        resolve(msg);
+      });
+      try {
+        child.stdin.write(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id,
+            method: "tools/call",
+            params: { name, arguments: args },
+          }) + "\n"
+        );
+      } catch {
+        clearTimeout(timer);
+        internalCalls.delete(id);
+        resolve(null);
+      }
+    });
+  }
+
+  async function waitForPageJsSettle(pageId) {
+    const totalMs = Math.round(cfg.jsWaitTimeout * 1000);
+    const quietMs = Math.round(cfg.jsWaitQuiet * 1000);
+    if (totalMs <= 0 || pageId == null) return;
+    const deadline = Date.now() + totalMs;
+
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const remaining = deadline - Date.now();
+      if (remaining < 100) return;
+      const fnSource = buildJsSettleFunction(remaining, Math.min(quietMs, remaining));
+      const resp = await sendInternalToolCall(
+        "evaluate_script",
+        { pageId, function: fnSource },
+        remaining + 1500
+      );
+      if (!resp) return;
+      if (isNavigationContextError(resp)) {
+        const pause = Math.min(300, Math.max(0, deadline - Date.now()));
+        if (pause > 0) await sleep(pause);
+        continue;
+      }
+      return;
+    }
+  }
 
   const childRl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
   childRl.on("line", (line) => {
     if (!line.trim()) return;
     try {
       const msg = JSON.parse(line);
-      if (msg && msg.id !== undefined && pendingCalls.has(msg.id)) {
-        const meta = pendingCalls.get(msg.id);
-        pendingCalls.delete(msg.id);
-        pacer.afterCall(meta.name, meta.args, meta.siteKey, msg.result);
-        meta.resolveDone();
+      if (msg && msg.id !== undefined) {
+        if (internalCalls.has(msg.id)) {
+          const resolveInternal = internalCalls.get(msg.id);
+          internalCalls.delete(msg.id);
+          resolveInternal(msg);
+          return;
+        }
+        if (pendingCalls.has(msg.id)) {
+          const meta = pendingCalls.get(msg.id);
+          pendingCalls.delete(msg.id);
+          pacer.afterCall(meta.name, meta.args, meta.siteKey, msg.result);
+          meta.resolveDone({ line, msg });
+          return;
+        }
       }
     } catch {}
     process.stdout.write(line + "\n");
   });
 
-  // Serialize tools/call processing so consecutive clicks/navigations pace accurately.
+  // Serialize tools/call processing so pacing and post-action JS settle waits never interleave.
   let callChain = Promise.resolve();
 
   const stdinRl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
@@ -464,10 +643,17 @@ async function main() {
         if (msg.id !== undefined) {
           pendingCalls.set(msg.id, { name, args, siteKey, resolveDone });
         } else {
-          resolveDone();
+          resolveDone(null);
         }
         child.stdin.write(line + "\n");
-        await donePromise;
+        const completed = await donePromise;
+        if (completed) {
+          if (shouldWaitForJsSettle(name, args, completed.msg?.result, cfg)) {
+            const targetPageId = pacer.extractPageId(args);
+            await waitForPageJsSettle(targetPageId);
+          }
+          process.stdout.write(completed.line + "\n");
+        }
       });
     } else {
       child.stdin.write(line + "\n");
@@ -475,8 +661,10 @@ async function main() {
   });
 
   const shutdown = (code = 0) => {
-    for (const meta of pendingCalls.values()) meta.resolveDone();
+    for (const meta of pendingCalls.values()) meta.resolveDone(null);
     pendingCalls.clear();
+    for (const resolveInternal of internalCalls.values()) resolveInternal(null);
+    internalCalls.clear();
     try {
       child.kill();
     } catch {}
@@ -492,7 +680,11 @@ async function main() {
   process.on("SIGTERM", () => shutdown(0));
 }
 
-main().catch((err) => {
-  process.stderr.write(`[host-browser-cdp-mcp] Fatal: ${err?.stack || err}\n`);
-  process.exit(1);
-});
+const isDirectRun =
+  process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+if (isDirectRun) {
+  main().catch((err) => {
+    process.stderr.write(`[host-browser-cdp-mcp] Fatal: ${err?.stack || err}\n`);
+    process.exit(1);
+  });
+}

@@ -231,6 +231,8 @@ Replace `9222` if you overrode `host_browser_port` / `-BrowserPort`, or replace 
 | `host_browser_port` | `9222` | Host TCP port where vanilla Chrome listens (`--remote-debugging-port`) |
 | `click_delay_min` | `1.0` | Minimum random pause (seconds) between consecutive clicks/navigations on the same website origin |
 | `click_delay_max` | `2.0` | Maximum random pause (seconds) between consecutive clicks/navigations on the same website origin |
+| `js_wait_timeout` | `5.0` | Maximum seconds to wait after navigations/clicks/Enter for dynamic JS content (e.g. Google AI Overview, SPAs) to settle (`0` disables) |
+| `js_wait_quiet` | `0.8` | Quiet DOM/resource window (seconds) after `document.readyState === "complete"` before returning early |
 
 Override when running multiple isolated instances:
 
