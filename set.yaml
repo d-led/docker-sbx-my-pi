@@ -754,7 +754,6 @@ capabilities:
                 cat <<'SYSTEM_MD_EOF' > /home/agent/.pi/agent/SYSTEM.md
               <rules>
               - Use `read`/`edit`/`write` for files, `bash` (`rg`, `fd`) for commands/search, and `codemode` to batch independent tool calls.
-              - Be direct and concise; cite exact file paths when referencing files.
               </rules>
               SYSTEM_MD_EOF
               fi
