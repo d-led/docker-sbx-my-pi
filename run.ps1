@@ -33,6 +33,50 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+if ($Sandbox -notmatch '^[A-Za-z0-9][A-Za-z0-9_.-]*$') {
+    throw "Invalid -Sandbox name '$Sandbox'. Use alphanumeric characters, '.', '_' or '-' starting with an alphanumeric character."
+}
+foreach ($portEntry in @(
+    @{ Name = "-UiPort"; Value = $UiPort },
+    @{ Name = "-SpeechPort"; Value = $SpeechPort },
+    @{ Name = "-BrowserPort"; Value = $BrowserPort },
+    @{ Name = "-PiWebPort"; Value = $PiWebPort }
+)) {
+    if ($portEntry.Value -lt 1 -or $portEntry.Value -gt 65535) {
+        throw "Invalid $($portEntry.Name) value $($portEntry.Value). Port must be between 1 and 65535."
+    }
+}
+if ([double]::IsNaN($JsWaitTimeout) -or [double]::IsInfinity($JsWaitTimeout) -or $JsWaitTimeout -lt 0) {
+    throw "Invalid -JsWaitTimeout value '$JsWaitTimeout'. Must be a finite number >= 0."
+}
+if ([double]::IsNaN($JsWaitQuiet) -or [double]::IsInfinity($JsWaitQuiet) -or $JsWaitQuiet -lt 0) {
+    throw "Invalid -JsWaitQuiet value '$JsWaitQuiet'. Must be a finite number >= 0."
+}
+
+function Format-Win32Arg([string]$Arg) {
+    if ($null -eq $Arg -or $Arg.Length -eq 0) { return '""' }
+    if ($Arg -notmatch '[\s"]') { return $Arg }
+    $escaped = [regex]::Replace($Arg, '(\\*)"', '$1$1\"')
+    $escaped = [regex]::Replace($escaped, '(\\+)$', '$1$1')
+    return '"' + $escaped + '"'
+}
+
+function Protect-UserOnlyDirectory([string]$DirPath) {
+    try {
+        $acl = New-Object System.Security.AccessControl.DirectorySecurity
+        $acl.SetAccessRuleProtection($true, $false)
+        $inheritFlags = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
+        $propFlags = [System.Security.AccessControl.PropagationFlags]::None
+        $allow = [System.Security.AccessControl.AccessControlType]::Allow
+        $full = [System.Security.AccessControl.FileSystemRights]::FullControl
+        $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+        $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($currentUser, $full, $inheritFlags, $propFlags, $allow)))
+        $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule((New-Object System.Security.Principal.SecurityIdentifier("S-1-5-18")), $full, $inheritFlags, $propFlags, $allow)))
+        $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule((New-Object System.Security.Principal.SecurityIdentifier("S-1-5-32-544")), $full, $inheritFlags, $propFlags, $allow)))
+        Set-Acl -LiteralPath $DirPath -AclObject $acl
+    } catch {}
+}
+
 function Refresh-SessionPath {
     $machinePath = [System.Environment]::GetEnvironmentVariable("Path", "Machine")
     $userPath = [System.Environment]::GetEnvironmentVariable("Path", "User")
@@ -525,10 +569,9 @@ if (!isCurrent) {
 process.stdout.write(changed ? "migrated\n" : "ok\n");
 "@ -replace "`r`n", "`n"
     $sbxExe = (Get-Command sbx).Source
-    $safeSandbox = $SandboxName.Replace('"', '\"')
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $sbxExe
-    $psi.Arguments = "exec -i --no-progress `"$safeSandbox`" bash -lc `"node`""
+    $psi.Arguments = ((@("exec", "-i", "--no-progress", $SandboxName, "bash", "-lc", "node") | ForEach-Object { Format-Win32Arg $_ }) -join " ")
     $psi.UseShellExecute = $false
     $psi.RedirectStandardInput = $true
     $psi.RedirectStandardOutput = $true
@@ -689,10 +732,9 @@ if (cfg.guidance && fs.existsSync(agentsPath)) {
 process.stdout.write(changes.join(",") + "\n");
 "@ -replace "`r`n", "`n"
     $sbxExe = (Get-Command sbx).Source
-    $safeSandbox = $SandboxName.Replace('"', '\"')
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $sbxExe
-    $psi.Arguments = "exec -i --no-progress `"$safeSandbox`" bash -lc `"node`""
+    $psi.Arguments = ((@("exec", "-i", "--no-progress", $SandboxName, "bash", "-lc", "node") | ForEach-Object { Format-Win32Arg $_ }) -join " ")
     $psi.UseShellExecute = $false
     $psi.RedirectStandardInput = $true
     $psi.RedirectStandardOutput = $true
@@ -772,10 +814,9 @@ for (const item of items) {
 process.stdout.write(updated.join(",") + "\n");
 "@ -replace "`r`n", "`n"
     $sbxExe = (Get-Command sbx).Source
-    $safeSandbox = $SandboxName.Replace('"', '\"')
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $sbxExe
-    $psi.Arguments = "exec -i --no-progress `"$safeSandbox`" bash -lc `"node`""
+    $psi.Arguments = ((@("exec", "-i", "--no-progress", $SandboxName, "bash", "-lc", "node") | ForEach-Object { Format-Win32Arg $_ }) -join " ")
     $psi.UseShellExecute = $false
     $psi.RedirectStandardInput = $true
     $psi.RedirectStandardOutput = $true
@@ -827,14 +868,6 @@ function Save-SessionState {
     $json = $State | ConvertTo-Json -Depth 5
     [System.IO.File]::WriteAllText($tmpFile, $json, [System.Text.Encoding]::UTF8)
     Move-Item -LiteralPath $tmpFile -Destination $StateFile -Force
-}
-
-function Format-Win32Arg([string]$Arg) {
-    if ($null -eq $Arg -or $Arg.Length -eq 0) { return '""' }
-    if ($Arg -notmatch '[\s"]') { return $Arg }
-    $escaped = [regex]::Replace($Arg, '(\\*)"', '$1$1\"')
-    $escaped = [regex]::Replace($escaped, '(\\+)$', '$1$1')
-    return '"' + $escaped + '"'
 }
 
 function Start-BackgroundHostProcess {
@@ -990,7 +1023,7 @@ function Stop-ManagedChromeProcesses {
             Where-Object { $_ } |
             Select-Object -Unique
     )
-    $portRegex = if ($BrowserPort -gt 0) { "(?i)(?:^|\s)[""']?--remote-debugging-port=$BrowserPort(?:[""']|\s|$)" } else { "" }
+    if ($targetDirs.Count -eq 0) { return }
 
     for ($pass = 1; $pass -le 2; $pass++) {
         try {
@@ -1005,40 +1038,21 @@ function Stop-ManagedChromeProcesses {
             $byPid[[int]$proc.ProcessId] = $proc
         }
 
-        $portPids = @{}
-        if ($BrowserPort -gt 0) {
-            foreach ($lp in (Get-ListeningPidsForPort -Port $BrowserPort)) {
-                $portPids[$lp] = $true
-            }
-        }
-
         $matched = @{}
         foreach ($proc in $chromeProcs) {
             $procId = [int]$proc.ProcessId
             $cmdLine = [string]$proc.CommandLine
-            $isMatch = $false
-            if ($BrowserPid -gt 0 -and $procId -eq $BrowserPid) {
-                $isMatch = $true
-            }
-            if (-not $isMatch -and $portPids.ContainsKey($procId)) {
-                $isMatch = $true
-            }
-            if (-not $isMatch -and $portRegex -and $cmdLine -and ($cmdLine -match $portRegex)) {
-                $isMatch = $true
-            }
-            if (-not $isMatch -and $targetDirs.Count -gt 0) {
-                $rawDir = Get-UserDataDirFromCmdLine $cmdLine
-                if ($rawDir) {
-                    $normDir = Normalize-FsPath $rawDir
-                    foreach ($td in $targetDirs) {
-                        if ([string]::Equals($normDir, $td, [System.StringComparison]::OrdinalIgnoreCase)) {
-                            $isMatch = $true
-                            break
-                        }
-                    }
+            $rawDir = Get-UserDataDirFromCmdLine $cmdLine
+            if (-not $rawDir) { continue }
+            $normDir = Normalize-FsPath $rawDir
+            $dirMatches = $false
+            foreach ($td in $targetDirs) {
+                if ([string]::Equals($normDir, $td, [System.StringComparison]::OrdinalIgnoreCase)) {
+                    $dirMatches = $true
+                    break
                 }
             }
-            if ($isMatch) {
+            if ($dirMatches) {
                 $matched[$procId] = [int]$proc.ParentProcessId
             }
         }
@@ -1089,7 +1103,7 @@ function Stop-ManagedChromeProcesses {
             Stop-ProcessTree -ProcId $id -Force
         }
         $stillAlive = Wait-PidsExit -Pids $remaining -TimeoutSeconds 2
-        if ($stillAlive.Count -eq 0 -and ($BrowserPort -le 0 -or (Get-ListeningPidsForPort -Port $BrowserPort).Count -eq 0)) {
+        if ($stillAlive.Count -eq 0) {
             return
         }
         Start-Sleep -Milliseconds 250
@@ -1283,8 +1297,8 @@ function Start-DetachedCleanup {
         [int]$WatchPid = 0
     )
     $psExe = Get-HostPowerShellExe
-    $argStr = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$CleanupScript`" -StateFile `"$StateFile`" -WatchPid $WatchPid"
-    $cmdLine = "`"$psExe`" $argStr"
+    $argStr = ((@("-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", $CleanupScript, "-StateFile", $StateFile, "-WatchPid", "$WatchPid") | ForEach-Object { Format-Win32Arg $_ }) -join " ")
+    $cmdLine = "$(Format-Win32Arg $psExe) $argStr"
 
     # Spawn via WMI (WmiPrvSE.exe) so the watchdog lives completely outside the CLI's
     # console process group, ConPTY, and Windows Terminal Job Object and survives window close.
@@ -1451,6 +1465,7 @@ $browserDataDir = (Join-Path $targetWs ".host-browser").TrimEnd('\', '/')
 $runId = [guid]::NewGuid().ToString("N")
 $runDir = Join-Path (Join-Path $env:TEMP "docker-sbx-my-pi") $runId
 New-Item -ItemType Directory -Path $runDir -Force | Out-Null
+Protect-UserOnlyDirectory -DirPath $runDir
 $cleanupScript = Join-Path $runDir "cleanup.ps1"
 $stateFile = Join-Path $runDir "state.json"
 $doneFile = Join-Path $runDir "done"
@@ -1491,12 +1506,12 @@ try {
                 $presetKeyEnvs = @($resolvedPreset.KeyEnvs)
                 if ($presetKeyEnvs.Count -gt 0) { $suggestEnv = [string]$presetKeyEnvs[0] }
             }
-            Write-Host "Note: No custom secret found for provider '$resolvedProvider' ($suggestHost). Add your token with:"
-            Write-Host "  'YOUR_TOKEN' | sbx secret set-custom --host $suggestHost --env $suggestEnv --header Authorization --value-stdin"
+            Write-Host "Note: No custom secret found for provider '$resolvedProvider' ($suggestHost). Add your token without saving it to shell history:"
+            Write-Host "  `$t = Read-Host `"$resolvedProvider API token`" -AsSecureString; [Net.NetworkCredential]::new(`"`", `$t).Password | sbx secret set-custom --host $suggestHost --env $suggestEnv --header Authorization --value-stdin; Remove-Variable t"
         }
     } elseif (-not $hasAnthropicSecret -and -not $hasOtherLlmSecret) {
-        Write-Host "Note: No LLM provider secret found in sbx. To use Meta Muse Ember 1.1, run:"
-        Write-Host "  'YOUR_TOKEN' | sbx secret set-custom --host api.meta.ai --env META_API_KEY --header Authorization --value-stdin"
+        Write-Host "Note: No LLM provider secret found in sbx. To use Meta Muse Ember 1.1 without saving the token to shell history, run:"
+        Write-Host '  $t = Read-Host "Meta API token" -AsSecureString; [Net.NetworkCredential]::new("", $t).Password | sbx secret set-custom --host api.meta.ai --env META_API_KEY --header Authorization --value-stdin; Remove-Variable t'
     }
 
     $sandboxCwd = if ($sandboxEntry -and $sandboxEntry.effective_working_dir) {
@@ -1523,26 +1538,32 @@ try {
         }
     }
 
-    # 1. Attach to existing host Chrome CDP or start vanilla host Chrome with CDP.
+    # 1. Attach to existing host Chrome CDP (only if using our dedicated profile) or start vanilla host Chrome with CDP.
+    $expectedBrowserDir = [System.IO.Path]::GetFullPath($browserDataDir).TrimEnd('\', '/')
     if (Test-CdpEndpoint -Port $BrowserPort) {
-        Write-Host "Attaching to running host Chrome CDP on http://127.0.0.1:$BrowserPort."
         $cdpPids = @(Get-ListeningPidsForPort -Port $BrowserPort)
-        if ($cdpPids.Count -gt 0) {
-            $sessionState.browserPid = [int]$cdpPids[0]
-            try {
-                foreach ($cdpPid in $cdpPids) {
-                    $cProc = Get-CimInstance Win32_Process -Filter "ProcessId = $cdpPid" -ErrorAction SilentlyContinue
-                    if ($cProc -and $cProc.Name -ieq "chrome.exe") {
-                        $discoveredDir = Get-ChromeUserDataDirFromCmdLine ([string]$cProc.CommandLine)
-                        if ($discoveredDir) {
-                            $dirs = @($sessionState.browserDataDirs) + @($discoveredDir)
-                            $sessionState.browserDataDirs = @($dirs | Where-Object { $_ } | Select-Object -Unique)
+        $matchedCdpPid = 0
+        try {
+            foreach ($cdpPid in $cdpPids) {
+                $cProc = Get-CimInstance Win32_Process -Filter "ProcessId = $cdpPid" -ErrorAction SilentlyContinue
+                if ($cProc -and $cProc.Name -ieq "chrome.exe") {
+                    $discoveredDir = Get-ChromeUserDataDirFromCmdLine ([string]$cProc.CommandLine)
+                    if ($discoveredDir) {
+                        try { $normDiscovered = [System.IO.Path]::GetFullPath($discoveredDir).TrimEnd('\', '/') } catch { $normDiscovered = $discoveredDir.TrimEnd('\', '/') }
+                        if ([string]::Equals($normDiscovered, $expectedBrowserDir, [System.StringComparison]::OrdinalIgnoreCase)) {
+                            $matchedCdpPid = [int]$cdpPid
+                            break
                         }
                     }
                 }
-            } catch {}
-            Save-SessionState -StateFile $stateFile -State $sessionState
+            }
+        } catch {}
+        if ($matchedCdpPid -le 0) {
+            throw "Port $BrowserPort already serves a CDP endpoint that does not belong to '$browserDataDir' (refusing to attach to or terminate another Chrome profile). Close it or pass -BrowserPort <other-port>."
         }
+        Write-Host "Attaching to running host Chrome CDP on http://127.0.0.1:$BrowserPort (profile: $browserDataDir)."
+        $sessionState.browserPid = $matchedCdpPid
+        Save-SessionState -StateFile $stateFile -State $sessionState
     } else {
         Stop-HangingChromeForProfile -BrowserDataDir $browserDataDir
         New-Item -ItemType Directory -Path $browserDataDir -Force | Out-Null
@@ -1555,6 +1576,7 @@ try {
         Write-Host "Starting vanilla host Chrome with CDP on http://127.0.0.1:$BrowserPort (state: $browserDataDir) ..."
         $chromeProc = Start-Process -FilePath $chromeExe -ArgumentList @(
             "--user-data-dir=`"$browserDataDir`"",
+            "--remote-debugging-address=127.0.0.1",
             "--remote-debugging-port=$BrowserPort",
             "--no-first-run",
             "--no-default-browser-check",
@@ -1572,9 +1594,21 @@ try {
             Start-Sleep -Milliseconds 200
         }
         $cdpPids = @(Get-ListeningPidsForPort -Port $BrowserPort)
-        if ($cdpPids.Count -gt 0) {
-            $sessionState.browserPid = [int]$cdpPids[0]
-            Save-SessionState -StateFile $stateFile -State $sessionState
+        foreach ($cdpPid in $cdpPids) {
+            try {
+                $cProc = Get-CimInstance Win32_Process -Filter "ProcessId = $cdpPid" -ErrorAction SilentlyContinue
+                if ($cProc -and $cProc.Name -ieq "chrome.exe") {
+                    $discoveredDir = Get-ChromeUserDataDirFromCmdLine ([string]$cProc.CommandLine)
+                    if ($discoveredDir) {
+                        try { $normDiscovered = [System.IO.Path]::GetFullPath($discoveredDir).TrimEnd('\', '/') } catch { $normDiscovered = $discoveredDir.TrimEnd('\', '/') }
+                        if ([string]::Equals($normDiscovered, $expectedBrowserDir, [System.StringComparison]::OrdinalIgnoreCase)) {
+                            $sessionState.browserPid = [int]$cdpPid
+                            Save-SessionState -StateFile $stateFile -State $sessionState
+                            break
+                        }
+                    }
+                }
+            } catch {}
         }
     }
 
@@ -1665,6 +1699,8 @@ try {
         $useGpu = $wantsGpu -and (-not $NoGpu) -and (Test-HostNvidiaGpu)
         $speechBaseArgs = @(
             "run", "-d", "--rm",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges:true",
             "--name", $speechContainer,
             "--network", $voiceNet,
             "-p", "127.0.0.1:${SpeechPort}:7900",
@@ -1720,6 +1756,8 @@ try {
         Write-Host "Starting pi-web-voice container for sandbox '$Sandbox' on $uiUrl (Ctrl+C or close window to stop)..."
         $voiceRunArgs = @(
             "run", "-d", "--rm",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges:true",
             "--name", $voiceContainer,
             "--network", $voiceNet,
             "--add-host=host.docker.internal:host-gateway",

@@ -4,5 +4,10 @@ Thumbs.db
 *.log
 __pycache__/
 *.py[cod]
+.ruff_cache/
 .env
+.env.*
+!.env.example
 .host-browser/
+*.pem
+*.key

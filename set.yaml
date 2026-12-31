@@ -32,7 +32,7 @@ capabilities:
     config:
       runtime:
         allow:
-          - host.docker.internal
+          - "host.docker.internal:${{ kit.args.host_browser_port }}"
           - "localhost:${{ kit.args.host_browser_port }}"
           - "${{ kit.args.model_provider_host }}"
           - registry.npmjs.org
@@ -94,6 +94,40 @@ capabilities:
               const RATE_LIMITED_TOOLS = new Set([...CLICK_TOOLS, ...NAV_TOOLS]);
               const JS_SETTLE_TOOLS = new Set(["navigate_page", "new_page", "click", "click_at", "press_key", "fill_form"]);
               const PAGE_LINE_RE = /^\s*(\d+):\s+(\S+?)(\s+\[selected\])?\s*$/;
+              const ALLOWED_CDP_HOSTS = new Set(["host.docker.internal", "127.0.0.1", "localhost", "::1"]);
+              const ALLOWED_HTTP_METHODS = new Set(["GET", "PUT", "POST", "HEAD"]);
+              const ALLOWED_WS_UPGRADE_HEADERS = new Set([
+                "upgrade",
+                "connection",
+                "sec-websocket-key",
+                "sec-websocket-version",
+                "sec-websocket-extensions",
+                "sec-websocket-protocol",
+                "origin",
+                "user-agent",
+              ]);
+              const PACKAGE_SPEC_RE = /^chrome-devtools-mcp(?:@[A-Za-z0-9][A-Za-z0-9._+-]*)?$/;
+              const HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+
+              export function isAllowedCdpHttpPath(rawPath) {
+                if (typeof rawPath !== "string" || !rawPath.startsWith("/")) return false;
+                if (/[\r\n\x00-\x1f\x7f\s]/.test(rawPath)) return false;
+                const pathname = rawPath.split("?", 1)[0];
+                return pathname === "/json" || pathname.startsWith("/json/");
+              }
+
+              export function isAllowedCdpWsPath(rawPath) {
+                if (typeof rawPath !== "string" || !rawPath.startsWith("/")) return false;
+                if (/[\r\n\x00-\x1f\x7f\s]/.test(rawPath)) return false;
+                const pathname = rawPath.split("?", 1)[0];
+                return pathname.startsWith("/devtools/");
+              }
+
+              function sanitizeHeaderValue(val) {
+                const s = Array.isArray(val) ? val.join(", ") : String(val);
+                if (/[\r\n\x00]/.test(s)) return null;
+                return s;
+              }
 
               export function parseArgs(argv) {
                 const cfg = {
@@ -118,6 +152,14 @@ capabilities:
                   else if (a === "--js-wait-timeout") cfg.jsWaitTimeout = Number(next());
                   else if (a === "--js-wait-quiet") cfg.jsWaitQuiet = Number(next());
                   else if (a === "--package") cfg.packageSpec = next();
+                }
+                cfg.hostCdpHost = String(cfg.hostCdpHost || "").trim().toLowerCase();
+                if (!ALLOWED_CDP_HOSTS.has(cfg.hostCdpHost)) {
+                  throw new Error(`Invalid --host-cdp-host: ${cfg.hostCdpHost} (allowed: ${[...ALLOWED_CDP_HOSTS].join(", ")})`);
+                }
+                cfg.packageSpec = String(cfg.packageSpec || "").trim();
+                if (!PACKAGE_SPEC_RE.test(cfg.packageSpec)) {
+                  throw new Error(`Invalid --package: ${cfg.packageSpec}`);
                 }
                 if (!Number.isInteger(cfg.hostCdpPort) || cfg.hostCdpPort < 1 || cfg.hostCdpPort > 65535) {
                   throw new Error(`Invalid --host-cdp-port: ${cfg.hostCdpPort}`);
@@ -258,18 +300,30 @@ capabilities:
                * Raw TCP HTTP/1.1 helper to talk directly to host.docker.internal:<port>
                * without Node's HTTP_PROXY rewriting or rejecting Host: 127.0.0.1:<port>.
                */
-              function rawHttpForward(host, port, method, path, extraHeaders = {}) {
+              function rawHttpForward(host, port, method, reqPath, extraHeaders = {}) {
                 return new Promise((resolve, reject) => {
+                  const safeMethod = String(method || "GET").toUpperCase();
+                  if (!ALLOWED_HTTP_METHODS.has(safeMethod)) {
+                    reject(new Error(`Disallowed CDP HTTP method: ${safeMethod}`));
+                    return;
+                  }
+                  if (!isAllowedCdpHttpPath(reqPath)) {
+                    reject(new Error(`Disallowed CDP HTTP path: ${reqPath}`));
+                    return;
+                  }
                   const sock = net.connect({ host, port });
                   const headerLines = [
-                    `${method} ${path} HTTP/1.1`,
+                    `${safeMethod} ${reqPath} HTTP/1.1`,
                     `Host: 127.0.0.1:${port}`,
                     `Connection: close`,
                   ];
                   for (const [k, v] of Object.entries(extraHeaders)) {
                     const lk = k.toLowerCase();
                     if (lk === "host" || lk === "connection" || lk === "accept-encoding") continue;
-                    if (v !== undefined) headerLines.push(`${k}: ${Array.isArray(v) ? v.join(", ") : v}`);
+                    if (!HEADER_NAME_RE.test(k) || v === undefined) continue;
+                    const safeVal = sanitizeHeaderValue(v);
+                    if (safeVal === null) continue;
+                    headerLines.push(`${k}: ${safeVal}`);
                   }
                   const reqBuf = Buffer.from(headerLines.join("\r\n") + "\r\n\r\n", "utf8");
                   let raw = Buffer.alloc(0);
@@ -336,7 +390,7 @@ capabilities:
                     if (!settled) {
                       settled = true;
                       sock.destroy();
-                      reject(new Error(`CDP HTTP timeout connecting to ${host}:${port}${path}`));
+                      reject(new Error(`CDP HTTP timeout connecting to ${host}:${port}${reqPath}`));
                     }
                   });
                   sock.on("error", (err) => {
@@ -371,12 +425,23 @@ capabilities:
               function startCdpShim(hostCdpHost, hostCdpPort) {
                 return new Promise((resolve, reject) => {
                   const server = http.createServer(async (req, res) => {
+                    const reqMethod = String(req.method || "GET").toUpperCase();
+                    const reqUrl = req.url || "/";
+                    if (!ALLOWED_HTTP_METHODS.has(reqMethod) || !isAllowedCdpHttpPath(reqUrl)) {
+                      const msg = JSON.stringify({ error: "Forbidden CDP request path or method" });
+                      res.writeHead(403, {
+                        "content-type": "application/json",
+                        "content-length": String(Buffer.byteLength(msg)),
+                      });
+                      res.end(msg);
+                      return;
+                    }
                     try {
                       const upstream = await rawHttpForward(
                         hostCdpHost,
                         hostCdpPort,
-                        req.method || "GET",
-                        req.url || "/",
+                        reqMethod,
+                        reqUrl,
                         req.headers
                       );
                       const addr = server.address();
@@ -409,14 +474,23 @@ capabilities:
                   });
 
                   server.on("upgrade", (req, clientSocket, head) => {
+                    const reqUrl = req.url || "/";
+                    if (!isAllowedCdpWsPath(reqUrl)) {
+                      clientSocket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+                      clientSocket.destroy();
+                      return;
+                    }
+                    const lines = [`GET ${reqUrl} HTTP/1.1`, `Host: 127.0.0.1:${hostCdpPort}`];
+                    for (let i = 0; i < req.rawHeaders.length; i += 2) {
+                      const k = req.rawHeaders[i];
+                      const v = req.rawHeaders[i + 1];
+                      const lk = k.toLowerCase();
+                      if (!ALLOWED_WS_UPGRADE_HEADERS.has(lk) || !HEADER_NAME_RE.test(k)) continue;
+                      const safeVal = sanitizeHeaderValue(v);
+                      if (safeVal === null) continue;
+                      lines.push(`${k}: ${safeVal}`);
+                    }
                     const upstream = net.connect({ host: hostCdpHost, port: hostCdpPort }, () => {
-                      const lines = [`GET ${req.url || "/"} HTTP/1.1`, `Host: 127.0.0.1:${hostCdpPort}`];
-                      for (let i = 0; i < req.rawHeaders.length; i += 2) {
-                        const k = req.rawHeaders[i];
-                        const v = req.rawHeaders[i + 1];
-                        if (k.toLowerCase() === "host") continue;
-                        lines.push(`${k}: ${v}`);
-                      }
                       upstream.write(lines.join("\r\n") + "\r\n\r\n");
                       if (head && head.length > 0) upstream.write(head);
                       upstream.pipe(clientSocket);
@@ -1047,9 +1121,13 @@ capabilities:
               ]);
 
               const DEFAULT_MAX_MB = 32;
+              const DEFAULT_MAX_COUNT = 8;
+              const DEFAULT_MAX_TOTAL_MB = 64;
               const MAX_CACHE_ENTRIES = 16;
               const PDF_HEADER = Buffer.from("%PDF-", "ascii");
               const NATIVE_PDF_MARKER_RE = /\[native-pdf:\s*([^\]]+)\]/g;
+              const TRUSTED_READ_MARKER_RE =
+                /^\[native-pdf:\s*([^\r\n\]]+)\]\r?\nPDF "[^"\r\n]+" \(\d+ KB\) is attached natively to your model input\./;
               const QUOTED_MENTION_RE = /(?:^|[\s([{"'])@"([^"\r\n]+\.pdf)"/gi;
               const UNQUOTED_MENTION_RE = /(?:^|[\s([{"'])@([^\s"'()[\]{},;<>]+\.pdf)(?=$|[\s)\]}.,;:!?])/gi;
               const SYSTEM_NOTE =
@@ -1061,6 +1139,17 @@ capabilities:
               export function getMaxPdfBytes() {
                 const raw = Number(process.env.PI_NATIVE_PDF_MAX_MB ?? DEFAULT_MAX_MB);
                 const mb = Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_MAX_MB;
+                return Math.floor(mb * 1024 * 1024);
+              }
+
+              export function getMaxPdfCount() {
+                const raw = Number(process.env.PI_NATIVE_PDF_MAX_COUNT ?? DEFAULT_MAX_COUNT);
+                return Number.isInteger(raw) && raw > 0 ? raw : DEFAULT_MAX_COUNT;
+              }
+
+              export function getMaxTotalPdfBytes() {
+                const raw = Number(process.env.PI_NATIVE_PDF_MAX_TOTAL_MB ?? DEFAULT_MAX_TOTAL_MB);
+                const mb = Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_MAX_TOTAL_MB;
                 return Math.floor(mb * 1024 * 1024);
               }
 
@@ -1195,6 +1284,46 @@ capabilities:
                 return null;
               }
 
+              function parseToolArgsObject(rawArgs) {
+                if (rawArgs && typeof rawArgs === "object") return rawArgs;
+                if (typeof rawArgs === "string") {
+                  try {
+                    const parsed = JSON.parse(rawArgs);
+                    return parsed && typeof parsed === "object" ? parsed : null;
+                  } catch {
+                    return null;
+                  }
+                }
+                return null;
+              }
+
+              function resolveReadPdfPath(rawArgs, cwd) {
+                const args = parseToolArgsObject(rawArgs);
+                const rawPath = args?.path;
+                if (typeof rawPath !== "string" || !rawPath.toLowerCase().endsWith(".pdf")) return null;
+                return resolveCandidatePath(rawPath, cwd);
+              }
+
+              function extractTrustedReadMarkerPath(text, expectedAbsPath, cwd) {
+                if (typeof text !== "string" || !expectedAbsPath) return null;
+                const m = TRUSTED_READ_MARKER_RE.exec(text);
+                if (!m) return null;
+                const markedAbs = resolveCandidatePath(m[1], cwd);
+                if (!markedAbs || markedAbs !== expectedAbsPath) return null;
+                return markedAbs;
+              }
+
+              function collectResponseStrings(value, out = []) {
+                if (typeof value === "string") {
+                  out.push(value);
+                } else if (Array.isArray(value)) {
+                  for (const item of value) collectResponseStrings(item, out);
+                } else if (value && typeof value === "object") {
+                  for (const v of Object.values(value)) collectResponseStrings(v, out);
+                }
+                return out;
+              }
+
               function collectPdfsFromText(text, cwd, { mentions = true, markers = false } = {}) {
                 const candidates = [];
                 if (mentions) candidates.push(...extractPdfMentions(text));
@@ -1211,6 +1340,23 @@ capabilities:
                 return pdfs;
               }
 
+              function createAttachmentBudget() {
+                const maxCount = getMaxPdfCount();
+                const maxTotalBytes = getMaxTotalPdfBytes();
+                let count = 0;
+                let totalBytes = 0;
+                return {
+                  tryConsume(pdf) {
+                    if (!pdf) return false;
+                    if (count >= maxCount) return false;
+                    if (totalBytes + pdf.size > maxTotalBytes) return false;
+                    count += 1;
+                    totalBytes += pdf.size;
+                    return true;
+                  },
+                };
+              }
+
               function hasPdfBlock(items, api, pdf) {
                 if (!Array.isArray(items)) return false;
                 return items.some((b) => {
@@ -1225,6 +1371,7 @@ capabilities:
 
               export function attachPdfsToPayload(payload, api, cwd) {
                 if (!payload || typeof payload !== "object") return undefined;
+                const budget = createAttachmentBudget();
 
                 // 1. OpenAI Responses API (Meta muse-ember-1.1 / muse-*, OpenAI Responses, Azure Responses)
                 if (
@@ -1233,6 +1380,14 @@ capabilities:
                     api === "openai-codex-responses") &&
                   Array.isArray(payload.input)
                 ) {
+                  const readPdfCalls = new Map();
+                  for (const item of payload.input) {
+                    if (item?.type === "function_call" && item.name === "read" && item.call_id) {
+                      const expected = resolveReadPdfPath(item.arguments, cwd);
+                      if (expected) readPdfCalls.set(item.call_id, expected);
+                    }
+                  }
+
                   let changed = false;
                   const nextInput = payload.input.map((item) => {
                     if (!item || typeof item !== "object") return item;
@@ -1257,7 +1412,7 @@ capabilities:
                             : [];
                       let itemChanged = false;
                       for (const pdf of pdfs) {
-                        if (hasPdfBlock(baseContent, api, pdf)) continue;
+                        if (hasPdfBlock(baseContent, api, pdf) || !budget.tryConsume(pdf)) continue;
                         baseContent.push(makeProviderPdfBlock(api, pdf));
                         itemChanged = true;
                       }
@@ -1267,6 +1422,8 @@ capabilities:
                     }
 
                     if (item.type === "function_call_output") {
+                      const expectedAbs = item.call_id ? readPdfCalls.get(item.call_id) : null;
+                      if (!expectedAbs) return item;
                       const text =
                         typeof item.output === "string"
                           ? item.output
@@ -1276,21 +1433,17 @@ capabilities:
                                 .map((c) => c.text)
                                 .join("\n")
                             : "";
-                      const pdfs = collectPdfsFromText(text, cwd, { mentions: false, markers: true });
-                      if (!pdfs.length) return item;
+                      const markedAbs = extractTrustedReadMarkerPath(text, expectedAbs, cwd);
+                      const pdf = markedAbs ? loadPdfFile(markedAbs, cwd) : null;
+                      if (!pdf) return item;
                       const baseOutput =
                         typeof item.output === "string"
                           ? [{ type: "input_text", text: item.output }]
                           : Array.isArray(item.output)
                             ? [...item.output]
                             : [];
-                      let itemChanged = false;
-                      for (const pdf of pdfs) {
-                        if (hasPdfBlock(baseOutput, api, pdf)) continue;
-                        baseOutput.push(makeProviderPdfBlock(api, pdf));
-                        itemChanged = true;
-                      }
-                      if (!itemChanged) return item;
+                      if (hasPdfBlock(baseOutput, api, pdf) || !budget.tryConsume(pdf)) return item;
+                      baseOutput.push(makeProviderPdfBlock(api, pdf));
                       changed = true;
                       return { ...item, output: baseOutput };
                     }
@@ -1302,11 +1455,24 @@ capabilities:
 
                 // 2. Anthropic Messages API
                 if (api === "anthropic-messages" && Array.isArray(payload.messages)) {
+                  const readPdfCalls = new Map();
+                  for (const msg of payload.messages) {
+                    if (msg?.role !== "assistant" || !Array.isArray(msg.content)) continue;
+                    for (const block of msg.content) {
+                      if (block?.type === "tool_use" && block.name === "read" && block.id) {
+                        const expected = resolveReadPdfPath(block.input, cwd);
+                        if (expected) readPdfCalls.set(block.id, expected);
+                      }
+                    }
+                  }
+
                   let changed = false;
                   const nextMessages = payload.messages.map((msg) => {
                     if (!msg || msg.role !== "user") return msg;
                     if (typeof msg.content === "string") {
-                      const pdfs = collectPdfsFromText(msg.content, cwd, { mentions: true, markers: false });
+                      const pdfs = collectPdfsFromText(msg.content, cwd, { mentions: true, markers: false }).filter((p) =>
+                        budget.tryConsume(p)
+                      );
                       if (!pdfs.length) return msg;
                       changed = true;
                       return {
@@ -1327,6 +1493,8 @@ capabilities:
                         return block;
                       }
                       if (block.type === "tool_result") {
+                        const expectedAbs = block.tool_use_id ? readPdfCalls.get(block.tool_use_id) : null;
+                        if (!expectedAbs) return block;
                         const text =
                           typeof block.content === "string"
                             ? block.content
@@ -1336,21 +1504,17 @@ capabilities:
                                   .map((c) => c.text)
                                   .join("\n")
                               : "";
-                        const pdfs = collectPdfsFromText(text, cwd, { mentions: false, markers: true });
-                        if (!pdfs.length) return block;
+                        const markedAbs = extractTrustedReadMarkerPath(text, expectedAbs, cwd);
+                        const pdf = markedAbs ? loadPdfFile(markedAbs, cwd) : null;
+                        if (!pdf) return block;
                         const base =
                           typeof block.content === "string"
                             ? [{ type: "text", text: block.content }]
                             : Array.isArray(block.content)
                               ? [...block.content]
                               : [];
-                        let blockChanged = false;
-                        for (const pdf of pdfs) {
-                          if (hasPdfBlock(base, api, pdf)) continue;
+                        if (!hasPdfBlock(base, api, pdf) && budget.tryConsume(pdf)) {
                           base.push(makeProviderPdfBlock(api, pdf));
-                          blockChanged = true;
-                        }
-                        if (blockChanged) {
                           msgChanged = true;
                           return { ...block, content: base };
                         }
@@ -1361,7 +1525,7 @@ capabilities:
                     if (extraUserDocs.length) {
                       const seen = new Set();
                       for (const pdf of extraUserDocs) {
-                        if (seen.has(pdf.absPath) || hasPdfBlock(nextContent, api, pdf)) continue;
+                        if (seen.has(pdf.absPath) || hasPdfBlock(nextContent, api, pdf) || !budget.tryConsume(pdf)) continue;
                         seen.add(pdf.absPath);
                         nextContent.push(makeProviderPdfBlock(api, pdf));
                         msgChanged = true;
@@ -1376,30 +1540,53 @@ capabilities:
 
                 // 3. Google Generative AI / Vertex
                 if ((api === "google-generative-ai" || api === "google-vertex") && Array.isArray(payload.contents)) {
+                  const readPdfCallsById = new Map();
+                  const readPdfPaths = new Set();
+                  for (const turn of payload.contents) {
+                    if (!turn || turn.role !== "model" || !Array.isArray(turn.parts)) continue;
+                    for (const part of turn.parts) {
+                      const fc = part?.functionCall;
+                      if (fc?.name === "read") {
+                        const expected = resolveReadPdfPath(fc.args, cwd);
+                        if (expected) {
+                          readPdfPaths.add(expected);
+                          if (fc.id) readPdfCallsById.set(fc.id, expected);
+                        }
+                      }
+                    }
+                  }
+
                   let changed = false;
                   const nextContents = payload.contents.map((turn) => {
                     if (!turn || !Array.isArray(turn.parts)) return turn;
                     const pdfs = [];
                     const seen = new Set();
                     for (const part of turn.parts) {
-                      if (typeof part?.text === "string") {
+                      if (turn.role === "user" && typeof part?.text === "string") {
                         for (const pdf of collectPdfsFromText(part.text, cwd, { mentions: true, markers: false })) {
                           if (!seen.has(pdf.absPath)) {
                             seen.add(pdf.absPath);
                             pdfs.push(pdf);
                           }
                         }
-                      } else if (part?.functionResponse?.response) {
-                        const serialized = JSON.stringify(part.functionResponse.response);
-                        for (const pdf of collectPdfsFromText(serialized, cwd, { mentions: false, markers: true })) {
-                          if (!seen.has(pdf.absPath)) {
+                      } else if (part?.functionResponse?.name === "read" && part.functionResponse.response) {
+                        const fr = part.functionResponse;
+                        const expectedById = fr.id ? readPdfCallsById.get(fr.id) : null;
+                        for (const str of collectResponseStrings(fr.response)) {
+                          const m = TRUSTED_READ_MARKER_RE.exec(str);
+                          if (!m) continue;
+                          const markedAbs = resolveCandidatePath(m[1], cwd);
+                          if (!markedAbs) continue;
+                          if (expectedById ? markedAbs !== expectedById : !readPdfPaths.has(markedAbs)) continue;
+                          const pdf = loadPdfFile(markedAbs, cwd);
+                          if (pdf && !seen.has(pdf.absPath)) {
                             seen.add(pdf.absPath);
                             pdfs.push(pdf);
                           }
                         }
                       }
                     }
-                    const toAdd = pdfs.filter((pdf) => !hasPdfBlock(turn.parts, api, pdf));
+                    const toAdd = pdfs.filter((pdf) => !hasPdfBlock(turn.parts, api, pdf) && budget.tryConsume(pdf));
                     if (!toAdd.length) return turn;
                     changed = true;
                     return { ...turn, parts: [...turn.parts, ...toAdd.map((p) => makeProviderPdfBlock(api, p))] };
@@ -1409,6 +1596,17 @@ capabilities:
 
                 // 4. OpenAI Chat Completions
                 if (api === "openai-completions" && Array.isArray(payload.messages)) {
+                  const readPdfCalls = new Map();
+                  for (const msg of payload.messages) {
+                    if (msg?.role !== "assistant" || !Array.isArray(msg.tool_calls)) continue;
+                    for (const tc of msg.tool_calls) {
+                      if (tc?.function?.name === "read" && tc.id) {
+                        const expected = resolveReadPdfPath(tc.function.arguments, cwd);
+                        if (expected) readPdfCalls.set(tc.id, expected);
+                      }
+                    }
+                  }
+
                   let changed = false;
                   const nextMessages = [];
                   for (const msg of payload.messages) {
@@ -1439,7 +1637,7 @@ capabilities:
                             : [];
                       let msgChanged = false;
                       for (const pdf of pdfs) {
-                        if (hasPdfBlock(base, api, pdf)) continue;
+                        if (hasPdfBlock(base, api, pdf) || !budget.tryConsume(pdf)) continue;
                         base.push(makeProviderPdfBlock(api, pdf));
                         msgChanged = true;
                       }
@@ -1453,16 +1651,20 @@ capabilities:
                     }
                     nextMessages.push(msg);
                     if (msg.role === "tool" && typeof msg.content === "string") {
-                      const pdfs = collectPdfsFromText(msg.content, cwd, { mentions: false, markers: true });
-                      if (pdfs.length) {
-                        changed = true;
-                        nextMessages.push({
-                          role: "user",
-                          content: [
-                            { type: "text", text: `Attached PDF from read tool: ${pdfs.map((p) => p.filename).join(", ")}` },
-                            ...pdfs.map((p) => makeProviderPdfBlock(api, p)),
-                          ],
-                        });
+                      const expectedAbs = msg.tool_call_id ? readPdfCalls.get(msg.tool_call_id) : null;
+                      if (expectedAbs) {
+                        const markedAbs = extractTrustedReadMarkerPath(msg.content, expectedAbs, cwd);
+                        const pdf = markedAbs ? loadPdfFile(markedAbs, cwd) : null;
+                        if (pdf && budget.tryConsume(pdf)) {
+                          changed = true;
+                          nextMessages.push({
+                            role: "user",
+                            content: [
+                              { type: "text", text: `Attached PDF from read tool: ${pdf.filename}` },
+                              makeProviderPdfBlock(api, pdf),
+                            ],
+                          });
+                        }
                       }
                     }
                   }
@@ -1525,13 +1727,29 @@ capabilities:
               chown -R agent:agent /home/agent/.pi/agent/extensions
         - description: Register host-browser stdio MCP server for Pi
           command:
-            - sh
-            - -c
-            - >-
-              mkdir -p /home/agent/.pi/agent &&
-              node -e '
+            - node
+            - -e
+            - |
               const fs = require("fs");
+              const path = require("path");
+              const [hostPort, delayMin, delayMax, jsTimeout, jsQuiet] = process.argv.slice(1).map((v) => String(v ?? "").trim());
+              const portNum = Number(hostPort);
+              if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+                throw new Error("Invalid host_browser_port: " + hostPort);
+              }
+              for (const [label, raw] of [
+                ["click_delay_min", delayMin],
+                ["click_delay_max", delayMax],
+                ["js_wait_timeout", jsTimeout],
+                ["js_wait_quiet", jsQuiet],
+              ]) {
+                const n = Number(raw);
+                if (!raw || !Number.isFinite(n) || n < 0) {
+                  throw new Error("Invalid " + label + ": " + raw);
+                }
+              }
               const p = "/home/agent/.pi/agent/mcp.json";
+              fs.mkdirSync(path.dirname(p), { recursive: true });
               let data = {};
               try { data = JSON.parse(fs.readFileSync(p, "utf8")); } catch {}
               if (!data || typeof data !== "object") data = {};
@@ -1541,13 +1759,17 @@ capabilities:
                 command: "node",
                 args: [
                   "/home/agent/.local/bin/host-browser-cdp-mcp.mjs",
-                  "--host-cdp-port", "${{ kit.args.host_browser_port }}",
-                  "--click-delay-min", "${{ kit.args.click_delay_min }}",
-                  "--click-delay-max", "${{ kit.args.click_delay_max }}",
-                  "--js-wait-timeout", "${{ kit.args.js_wait_timeout }}",
-                  "--js-wait-quiet", "${{ kit.args.js_wait_quiet }}"
+                  "--host-cdp-port", String(portNum),
+                  "--click-delay-min", delayMin,
+                  "--click-delay-max", delayMax,
+                  "--js-wait-timeout", jsTimeout,
+                  "--js-wait-quiet", jsQuiet
                 ],
                 exposure: "direct"
               };
               fs.writeFileSync(p, JSON.stringify(data, null, 2) + "\n", "utf8");
-              '
+            - "${{ kit.args.host_browser_port }}"
+            - "${{ kit.args.click_delay_min }}"
+            - "${{ kit.args.click_delay_max }}"
+            - "${{ kit.args.js_wait_timeout }}"
+            - "${{ kit.args.js_wait_quiet }}"

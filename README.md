@@ -39,7 +39,7 @@ Only **Docker** and **Google Chrome** need to be installed on the host.
 
 ### Host side (Docker & Chrome ONLY — no Python, `uv`, or Node.js required!)
 
-- **Host Browser:** Plain vanilla Windows Chrome launched with `--user-data-dir=<custom_dir> --remote-debugging-port=9222` (no Selenium, no WebDriver BiDi, no `--enable-automation`, and **no Python/`uv`/Node.js process on the host**). All MCP logic (`chrome-devtools-mcp`, CDP Host-header shim, and per-origin random click/navigation delays) runs inside the sandbox on Node 24.
+- **Host Browser:** Plain vanilla Windows Chrome launched with `--user-data-dir=<custom_dir> --remote-debugging-address=127.0.0.1 --remote-debugging-port=9222` (no Selenium, no WebDriver BiDi, no `--enable-automation`, and **no Python/`uv`/Node.js process on the host**). All MCP logic (`chrome-devtools-mcp`, CDP Host-header shim, and per-origin random click/navigation delays) runs inside the sandbox on Node 24. Because CDP grants the sandboxed agent full control over this browser profile, keep it separate from your daily browser and avoid signing into sensitive personal accounts (such as banking or primary email) in it.
 - **Containerized voice services** (regular Docker containers started by [`run.ps1`](run.ps1); voice models are **not** baked into images and download once on first run into a shared Docker named volume `my-pi-speech-data` reused across instances):
   - **Local EN/DE/RU Speech Server:** `ghcr.io/zubtsov/local-speech-server:latest` ([`zubtsov/local-speech-server`](https://github.com/zubtsov/local-speech-server), `127.0.0.1:7900`, thin CPU image `<500 MB` with native `libtinyasr.so`, Piper EN/DE/RU incl. `en_GB-jarvis-high`, and Kartoffel Nano; optional `:whisper-cuda` tag for GPU `faster-whisper`)
   - **Pi Web Voice Gateway & Extension:** `ghcr.io/zubtsov/pi-web-voice:latest` ([`zubtsov/pi-web-voice`](https://github.com/zubtsov/pi-web-voice), `127.0.0.1:7860`, thin Alpine reverse-proxy gateway)
@@ -185,6 +185,7 @@ C4Component
    ```powershell
    & "C:\Program Files\Google\Chrome\Application\chrome.exe" `
      --user-data-dir="$PWD\.host-browser" `
+     --remote-debugging-address=127.0.0.1 `
      --remote-debugging-port=9222 `
      --no-first-run --no-default-browser-check
    ```
@@ -252,6 +253,7 @@ $d = "$PWD\.host-browser"
 Remove-Item "$d\DevToolsActivePort","$d\SingletonLock","$d\SingletonCookie","$d\SingletonSocket","$d\lockfile" -Force -ErrorAction SilentlyContinue
 Start-Process "C:\Program Files\Google\Chrome\Application\chrome.exe" -ArgumentList @(
   "--user-data-dir=`"$d`"",
+  "--remote-debugging-address=127.0.0.1",
   "--remote-debugging-port=9222",
   "--no-first-run",
   "--no-default-browser-check",
@@ -285,10 +287,10 @@ sbx create --name my-pi-2 --kit-arg host_browser_port=9223 ghcr.io/zubtsov/my-pi
 
 Pi ships built-in providers such as `meta`, `deepseek`, `anthropic`, `openai`, `google`, `openrouter`, `groq` and `xai`. The launchers store your key as a custom `sbx` secret, allow the provider host through the sandbox network policy, and point Pi at the chosen provider and model.
 
-**Meta (`muse-ember-1.1`, default):**
+**Meta (`muse-ember-1.1`, default):** (prompts securely so the token is not saved to PowerShell history)
 
 ```powershell
-"YOUR_META_TOKEN" | sbx secret set-custom --host api.meta.ai --env META_API_KEY --header Authorization --value-stdin
+$t = Read-Host "Meta API token" -AsSecureString; [Net.NetworkCredential]::new('', $t).Password | sbx secret set-custom --host api.meta.ai --env META_API_KEY --header Authorization --value-stdin; Remove-Variable t
 ```
 
 ```bash
@@ -299,7 +301,7 @@ scripts/launch-locally.sh
 **DeepSeek (`deepseek-flash` / `deepseek-v4-pro`):**
 
 ```powershell
-"YOUR_DEEPSEEK_TOKEN" | sbx secret set-custom --host api.deepseek.com --env DEEPSEEK_API_KEY --header Authorization --value-stdin
+$t = Read-Host "DeepSeek API token" -AsSecureString; [Net.NetworkCredential]::new('', $t).Password | sbx secret set-custom --host api.deepseek.com --env DEEPSEEK_API_KEY --header Authorization --value-stdin; Remove-Variable t
 .\run.ps1 -Provider deepseek -Model deepseek-flash
 ```
 

@@ -7,7 +7,10 @@ on:
 
 permissions:
   contents: read
-  packages: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   REGISTRY: ghcr.io
@@ -15,9 +18,53 @@ env:
   PI_WEB_MIXIN_REF: 2856dedebbe1916158a0cda93e04653bed29e38e
 
 jobs:
-  build:
+  validate:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Verify embedded files in set.yaml match standalone sources
+        run: |
+          node - <<'EOF'
+          const fs = require("fs");
+          const yaml = fs.readFileSync("set.yaml", "utf8").replace(/\r\n/g, "\n");
+          const checks = [
+            ["HOST_BROWSER_CDP_MCP_EOF", "host-browser-cdp-mcp.mjs"],
+            ["SANDBOX_PROMPT_EXT_EOF", "pi-extensions/sandbox-prompt.js"],
+            ["NATIVE_PDF_EXT_EOF", "pi-extensions/native-pdf.js"],
+          ];
+          for (const [marker, filePath] of checks) {
+            const re = new RegExp(`^([ \\t]*)cat <<'${marker}' > [^\\n]+\\n([\\s\\S]*?)\\n\\1${marker}$`, "m");
+            const m = re.exec(yaml);
+            if (!m) {
+              console.error(`Missing embedded block ${marker} in set.yaml`);
+              process.exit(1);
+            }
+            const indent = m[1];
+            const embedded = m[2]
+              .split("\n")
+              .map((line) => (indent && line.startsWith(indent) ? line.slice(indent.length) : line))
+              .join("\n")
+              .replace(/\n$/, "");
+            const standalone = fs.readFileSync(filePath, "utf8").replace(/\r\n/g, "\n").replace(/\n$/, "");
+            if (embedded !== standalone) {
+              console.error(`Drift detected: set.yaml (${marker}) differs from ${filePath}`);
+              process.exit(1);
+            }
+          }
+          console.log("All embedded files in set.yaml match standalone sources.");
+          EOF
+
+  publish:
+    needs: validate
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

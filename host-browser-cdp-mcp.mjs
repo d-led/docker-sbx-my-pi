@@ -32,6 +32,40 @@ const NAV_TOOLS = new Set(["navigate_page", "new_page"]);
 const RATE_LIMITED_TOOLS = new Set([...CLICK_TOOLS, ...NAV_TOOLS]);
 const JS_SETTLE_TOOLS = new Set(["navigate_page", "new_page", "click", "click_at", "press_key", "fill_form"]);
 const PAGE_LINE_RE = /^\s*(\d+):\s+(\S+?)(\s+\[selected\])?\s*$/;
+const ALLOWED_CDP_HOSTS = new Set(["host.docker.internal", "127.0.0.1", "localhost", "::1"]);
+const ALLOWED_HTTP_METHODS = new Set(["GET", "PUT", "POST", "HEAD"]);
+const ALLOWED_WS_UPGRADE_HEADERS = new Set([
+  "upgrade",
+  "connection",
+  "sec-websocket-key",
+  "sec-websocket-version",
+  "sec-websocket-extensions",
+  "sec-websocket-protocol",
+  "origin",
+  "user-agent",
+]);
+const PACKAGE_SPEC_RE = /^chrome-devtools-mcp(?:@[A-Za-z0-9][A-Za-z0-9._+-]*)?$/;
+const HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+
+export function isAllowedCdpHttpPath(rawPath) {
+  if (typeof rawPath !== "string" || !rawPath.startsWith("/")) return false;
+  if (/[\r\n\x00-\x1f\x7f\s]/.test(rawPath)) return false;
+  const pathname = rawPath.split("?", 1)[0];
+  return pathname === "/json" || pathname.startsWith("/json/");
+}
+
+export function isAllowedCdpWsPath(rawPath) {
+  if (typeof rawPath !== "string" || !rawPath.startsWith("/")) return false;
+  if (/[\r\n\x00-\x1f\x7f\s]/.test(rawPath)) return false;
+  const pathname = rawPath.split("?", 1)[0];
+  return pathname.startsWith("/devtools/");
+}
+
+function sanitizeHeaderValue(val) {
+  const s = Array.isArray(val) ? val.join(", ") : String(val);
+  if (/[\r\n\x00]/.test(s)) return null;
+  return s;
+}
 
 export function parseArgs(argv) {
   const cfg = {
@@ -56,6 +90,14 @@ export function parseArgs(argv) {
     else if (a === "--js-wait-timeout") cfg.jsWaitTimeout = Number(next());
     else if (a === "--js-wait-quiet") cfg.jsWaitQuiet = Number(next());
     else if (a === "--package") cfg.packageSpec = next();
+  }
+  cfg.hostCdpHost = String(cfg.hostCdpHost || "").trim().toLowerCase();
+  if (!ALLOWED_CDP_HOSTS.has(cfg.hostCdpHost)) {
+    throw new Error(`Invalid --host-cdp-host: ${cfg.hostCdpHost} (allowed: ${[...ALLOWED_CDP_HOSTS].join(", ")})`);
+  }
+  cfg.packageSpec = String(cfg.packageSpec || "").trim();
+  if (!PACKAGE_SPEC_RE.test(cfg.packageSpec)) {
+    throw new Error(`Invalid --package: ${cfg.packageSpec}`);
   }
   if (!Number.isInteger(cfg.hostCdpPort) || cfg.hostCdpPort < 1 || cfg.hostCdpPort > 65535) {
     throw new Error(`Invalid --host-cdp-port: ${cfg.hostCdpPort}`);
@@ -196,18 +238,30 @@ function isNavigationContextError(msg) {
  * Raw TCP HTTP/1.1 helper to talk directly to host.docker.internal:<port>
  * without Node's HTTP_PROXY rewriting or rejecting Host: 127.0.0.1:<port>.
  */
-function rawHttpForward(host, port, method, path, extraHeaders = {}) {
+function rawHttpForward(host, port, method, reqPath, extraHeaders = {}) {
   return new Promise((resolve, reject) => {
+    const safeMethod = String(method || "GET").toUpperCase();
+    if (!ALLOWED_HTTP_METHODS.has(safeMethod)) {
+      reject(new Error(`Disallowed CDP HTTP method: ${safeMethod}`));
+      return;
+    }
+    if (!isAllowedCdpHttpPath(reqPath)) {
+      reject(new Error(`Disallowed CDP HTTP path: ${reqPath}`));
+      return;
+    }
     const sock = net.connect({ host, port });
     const headerLines = [
-      `${method} ${path} HTTP/1.1`,
+      `${safeMethod} ${reqPath} HTTP/1.1`,
       `Host: 127.0.0.1:${port}`,
       `Connection: close`,
     ];
     for (const [k, v] of Object.entries(extraHeaders)) {
       const lk = k.toLowerCase();
       if (lk === "host" || lk === "connection" || lk === "accept-encoding") continue;
-      if (v !== undefined) headerLines.push(`${k}: ${Array.isArray(v) ? v.join(", ") : v}`);
+      if (!HEADER_NAME_RE.test(k) || v === undefined) continue;
+      const safeVal = sanitizeHeaderValue(v);
+      if (safeVal === null) continue;
+      headerLines.push(`${k}: ${safeVal}`);
     }
     const reqBuf = Buffer.from(headerLines.join("\r\n") + "\r\n\r\n", "utf8");
     let raw = Buffer.alloc(0);
@@ -274,7 +328,7 @@ function rawHttpForward(host, port, method, path, extraHeaders = {}) {
       if (!settled) {
         settled = true;
         sock.destroy();
-        reject(new Error(`CDP HTTP timeout connecting to ${host}:${port}${path}`));
+        reject(new Error(`CDP HTTP timeout connecting to ${host}:${port}${reqPath}`));
       }
     });
     sock.on("error", (err) => {
@@ -309,12 +363,23 @@ function decodeChunked(buf) {
 function startCdpShim(hostCdpHost, hostCdpPort) {
   return new Promise((resolve, reject) => {
     const server = http.createServer(async (req, res) => {
+      const reqMethod = String(req.method || "GET").toUpperCase();
+      const reqUrl = req.url || "/";
+      if (!ALLOWED_HTTP_METHODS.has(reqMethod) || !isAllowedCdpHttpPath(reqUrl)) {
+        const msg = JSON.stringify({ error: "Forbidden CDP request path or method" });
+        res.writeHead(403, {
+          "content-type": "application/json",
+          "content-length": String(Buffer.byteLength(msg)),
+        });
+        res.end(msg);
+        return;
+      }
       try {
         const upstream = await rawHttpForward(
           hostCdpHost,
           hostCdpPort,
-          req.method || "GET",
-          req.url || "/",
+          reqMethod,
+          reqUrl,
           req.headers
         );
         const addr = server.address();
@@ -347,14 +412,23 @@ function startCdpShim(hostCdpHost, hostCdpPort) {
     });
 
     server.on("upgrade", (req, clientSocket, head) => {
+      const reqUrl = req.url || "/";
+      if (!isAllowedCdpWsPath(reqUrl)) {
+        clientSocket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+        clientSocket.destroy();
+        return;
+      }
+      const lines = [`GET ${reqUrl} HTTP/1.1`, `Host: 127.0.0.1:${hostCdpPort}`];
+      for (let i = 0; i < req.rawHeaders.length; i += 2) {
+        const k = req.rawHeaders[i];
+        const v = req.rawHeaders[i + 1];
+        const lk = k.toLowerCase();
+        if (!ALLOWED_WS_UPGRADE_HEADERS.has(lk) || !HEADER_NAME_RE.test(k)) continue;
+        const safeVal = sanitizeHeaderValue(v);
+        if (safeVal === null) continue;
+        lines.push(`${k}: ${safeVal}`);
+      }
       const upstream = net.connect({ host: hostCdpHost, port: hostCdpPort }, () => {
-        const lines = [`GET ${req.url || "/"} HTTP/1.1`, `Host: 127.0.0.1:${hostCdpPort}`];
-        for (let i = 0; i < req.rawHeaders.length; i += 2) {
-          const k = req.rawHeaders[i];
-          const v = req.rawHeaders[i + 1];
-          if (k.toLowerCase() === "host") continue;
-          lines.push(`${k}: ${v}`);
-        }
         upstream.write(lines.join("\r\n") + "\r\n\r\n");
         if (head && head.length > 0) upstream.write(head);
         upstream.pipe(clientSocket);
