@@ -2,9 +2,12 @@
  * Pi extension: Compact Sandbox Guidance & Extension Rules
  *
  * Works alongside Pi's native ~/.pi/agent/SYSTEM.md and compacted ~/.pi/agent/AGENTS.md:
- *  - Compresses Docker Sandbox's auto-injected `<!-- sbx:guidance start -->...<!-- sbx:guidance end -->`
- *    block (~20.7 KB) in `contextFiles` in-place if `sbx` ever re-injects or expands it, preserving
- *    workspace/project AGENTS.md files and any user text outside the markers verbatim.
+ *  - Compresses Docker Sandbox's auto-injected `sbx:guidance` block (~20.7 KB) in `contextFiles`
+ *    in-place if `sbx` ever re-injects or expands it, preserving workspace/project AGENTS.md files
+ *    and any user text outside the markers verbatim.
+ *  - Maintains the user-level prompt in a single place (`set.yaml`'s `agent-context@2`, wrapped in
+ *    `my-pi:guidance` markers): extracts it from `AGENTS.md` (falling back to the built kit
+ *    descriptor `/usr/share/sandbox/kit/set/kit.yaml`) and interpolates `${SANDBOX_NAME}` at runtime.
  *  - When a custom SYSTEM.md (`customPrompt`) is active, Pi skips `buildRules()`; this extension
  *    forwards any non-stock third-party `toolGuidelines` / `promptGuidelines` into a structured
  *    `<extension_rules>` section so third-party extensions keep their guidance.
@@ -16,16 +19,79 @@
  * preamble, remove or rename ~/.pi/agent/SYSTEM.md.
  */
 
-const SBX_GUIDANCE_RE = /<!--\s*sbx:guidance start\s*-->[\s\S]*?<!--\s*sbx:guidance end\s*-->/i;
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 
-export const COMPACT_SBX_GUIDANCE = `## Sandbox Environment
-- Persistent env: append exports to \`/etc/sandbox-persistent.sh\` (never shell completions); use \`bash -lc\` if \`PATH\` looks stale.
-- Host commands: always substitute \`$SANDBOX_NAME\` (never placeholders).
-- Network: outbound HTTP 403s come from the sandbox firewall; read the response body and tell the user the required host \`sbx policy\` action. Reach host localhost services via \`host.docker.internal:<port>\`.
-- Expose services: bind \`0.0.0.0\` and ask the user to run \`sbx port publish $SANDBOX_NAME <port>:<port>\`.
-- Git & auth: HTTPS Git/GitHub and LLM API auth are proxy-injected (ignore \`gh auth status\`, never print API sentinels or run \`pi auth login\`). Commit/push directly from the sandbox; workspace is host-mounted (clone mode only if \`/run/sandbox/source\` exists).
-- Packages & skills: install packages with passwordless \`sudo apt-get update && sudo apt-get install -y <pkg>\`; skills live in \`~/.agents/skills\`.
-- Web browsing: use \`host-browser\` MCP (host Chrome CDP), never launch an in-sandbox browser. On CAPTCHA/bot checks, never click them — keep the tab open, ask the user to verify, and continue other work in new tabs. Reject, minimize or at least accept cookie pop-ups.`;
+const SBX_START = "<!-- sbx:" + "guidance start -->";
+const SBX_END = "<!-- sbx:" + "guidance end -->";
+const MY_PI_START = "<!-- my-pi:" + "guidance start -->";
+const MY_PI_END = "<!-- my-pi:" + "guidance end -->";
+
+const SBX_GUIDANCE_RE = /<!--\s*sbx:guidance start\s*-->[\s\S]*?<!--\s*sbx:guidance end\s*-->/i;
+const MY_PI_GUIDANCE_RE =
+  /^([ \t]*)<!--\s*my-pi:guidance start\s*-->[ \t]*\r?\n([\s\S]*?)\r?\n\1<!--\s*my-pi:guidance end\s*-->[ \t]*$/im;
+
+const DEFAULT_KIT_PATH = "/usr/share/sandbox/kit/set/kit.yaml";
+const DEFAULT_AGENTS_PATH = path.join(os.homedir(), ".pi", "agent", "AGENTS.md");
+
+let cachedBundledGuidance;
+
+export function extractMyPiGuidance(text) {
+  if (typeof text !== "string") return null;
+  const match = MY_PI_GUIDANCE_RE.exec(text);
+  if (!match) return null;
+  const indent = match[1] || "";
+  const body = match[2]
+    .split(/\r?\n/)
+    .map((line) => (indent && line.startsWith(indent) ? line.slice(indent.length) : line))
+    .join("\n")
+    .trim();
+  return body || null;
+}
+
+export function loadBundledGuidance(kitPath = DEFAULT_KIT_PATH) {
+  if (kitPath === DEFAULT_KIT_PATH && cachedBundledGuidance !== undefined) {
+    return cachedBundledGuidance;
+  }
+  let result = null;
+  try {
+    result = extractMyPiGuidance(fs.readFileSync(kitPath, "utf8"));
+  } catch {
+    result = null;
+  }
+  if (kitPath === DEFAULT_KIT_PATH) {
+    cachedBundledGuidance = result;
+  }
+  return result;
+}
+
+export function renderGuidance(template, sandboxName = process.env.SANDBOX_NAME) {
+  if (typeof template !== "string") return "";
+  const name = String(sandboxName || "").trim();
+  if (!name) return template.trim();
+  return template.replace(/\$\{SANDBOX_NAME\}|\$SANDBOX_NAME\b/g, name).trim();
+}
+
+export function syncAgentsFile({
+  agentsPath = DEFAULT_AGENTS_PATH,
+  kitPath = DEFAULT_KIT_PATH,
+  sandboxName = process.env.SANDBOX_NAME,
+} = {}) {
+  if (!fs.existsSync(agentsPath)) return false;
+  const cur = fs.readFileSync(agentsPath, "utf8");
+  const sbxMatch = SBX_GUIDANCE_RE.exec(cur);
+  if (!sbxMatch) return false;
+  const template = extractMyPiGuidance(sbxMatch[0]) || loadBundledGuidance(kitPath);
+  if (!template) return false;
+  const rendered = renderGuidance(template, sandboxName);
+  const block = [SBX_START, MY_PI_START, rendered, MY_PI_END, SBX_END].join("\n");
+  const next = cur.replace(SBX_GUIDANCE_RE, () => block);
+  const finalText = next.endsWith("\n") ? next : next + "\n";
+  if (finalText === cur) return false;
+  fs.writeFileSync(agentsPath, finalText, "utf8");
+  return true;
+}
 
 const STOCK_RULE_PREFIXES = [
   "Use bash for file operations",
@@ -46,11 +112,26 @@ function isStockRule(rule) {
   return STOCK_RULE_PREFIXES.some((p) => trimmed.startsWith(p));
 }
 
-export function compressContextFile(file) {
+export function compressContextFile(
+  file,
+  { kitPath = DEFAULT_KIT_PATH, sandboxName = process.env.SANDBOX_NAME } = {}
+) {
   if (!file || typeof file.content !== "string") return file;
-  if (!SBX_GUIDANCE_RE.test(file.content)) return file;
-  const compressed = file.content.replace(SBX_GUIDANCE_RE, COMPACT_SBX_GUIDANCE).trim();
-  return compressed === file.content ? file : { ...file, content: compressed };
+  let content = file.content;
+  const sbxMatch = SBX_GUIDANCE_RE.exec(content);
+  if (sbxMatch) {
+    const template = extractMyPiGuidance(sbxMatch[0]) || loadBundledGuidance(kitPath);
+    if (!template) return file;
+    const rendered = renderGuidance(template, sandboxName);
+    content = content.replace(SBX_GUIDANCE_RE, () => rendered).trim();
+  } else if (MY_PI_GUIDANCE_RE.test(content)) {
+    const template = extractMyPiGuidance(content);
+    if (template) {
+      const rendered = renderGuidance(template, sandboxName);
+      content = content.replace(MY_PI_GUIDANCE_RE, () => rendered).trim();
+    }
+  }
+  return content === file.content ? file : { ...file, content };
 }
 
 function collectExtraRules(options) {

@@ -450,7 +450,6 @@ const os = require("os");
 const home = os.homedir();
 const wrapperPath = path.join(home, ".local", "bin", "host-browser-cdp-mcp.mjs");
 const mcpPath = path.join(home, ".pi", "agent", "mcp.json");
-const agentsPath = path.join(home, ".pi", "agent", "AGENTS.md");
 const cdpPort = "$CdpPort";
 const jsWaitTimeout = "$jsTimeoutStr";
 const jsWaitQuiet = "$jsQuietStr";
@@ -494,23 +493,6 @@ if (!isCurrent) {
   fs.writeFileSync(mcpPath, JSON.stringify(data, null, 2) + "\n", "utf8");
   changed = true;
 }
-
-if (fs.existsSync(agentsPath)) {
-  let agents = fs.readFileSync(agentsPath, "utf8");
-  const updated = agents
-    .replace(
-      "For any web browsing or web research, use the ``host-browser`` MCP tools (Selenium 4.52 + WebDriver BiDi in visible headful Chrome on the host) by default, and especially when direct HTTP calls fail, are blocked, return JavaScript-only content, or need login/CAPTCHA help. Never launch a browser inside the sandbox.",
-      "For any web browsing or web research, use the ``host-browser`` MCP tools (official ``chrome-devtools-mcp`` running inside the sandbox and driving a visible vanilla Chrome window on the host over CDP with persistent state and per-origin click pacing) by default, and especially when direct HTTP calls fail, are blocked, return JavaScript-only content, or need login/CAPTCHA help. Never launch a browser inside the sandbox."
-    )
-    .replace(
-      "When a CAPTCHA or other bot-verification challenge appears, never click it yourself: ask a human to complete verification in the visible host Chrome window, call ``browser_wait_for_verification`` to wait for the page to clear, then resume the task.",
-      "When a CAPTCHA, Cloudflare, DataDome, or other bot-verification challenge appears, never click it yourself: ask a human to complete verification in the visible host Chrome window, do not close that tab, and continue other work in separate tabs if needed. Once the human confirms verification is complete (or ``wait_for`` / ``take_snapshot`` confirms the challenge cleared), resume where you left off."
-    );
-  if (updated !== agents) {
-    fs.writeFileSync(agentsPath, updated, "utf8");
-    changed = true;
-  }
-}
 process.stdout.write(changed ? "migrated\n" : "ok\n");
 "@ -replace "`r`n", "`n"
     $sbxExe = (Get-Command sbx).Source
@@ -542,41 +524,76 @@ process.stdout.write(changed ? "migrated\n" : "ok\n");
     }
 }
 
+function Get-RepoTextFile(
+    [string]$RelativePath,
+    [string]$BaseDir = $PSScriptRoot
+) {
+    $localPath = if ($BaseDir) { Join-Path $BaseDir ($RelativePath -replace '/', '\') } else { "" }
+    if ($localPath -and (Test-Path -LiteralPath $localPath)) {
+        return ([System.IO.File]::ReadAllText($localPath, [System.Text.Encoding]::UTF8)) -replace "`r`n", "`n"
+    }
+    try {
+        $resp = Invoke-WebRequest -UseBasicParsing -Uri "https://raw.githubusercontent.com/zubtsov/docker-sbx-my-pi/main/$RelativePath"
+        if ($resp.RawContentStream) {
+            $resp.RawContentStream.Position = 0
+            $reader = New-Object System.IO.StreamReader($resp.RawContentStream, [System.Text.Encoding]::UTF8)
+            try {
+                return ($reader.ReadToEnd()) -replace "`r`n", "`n"
+            } finally {
+                $reader.Dispose()
+            }
+        }
+        return ([string]$resp.Content) -replace "`r`n", "`n"
+    } catch {
+        return $null
+    }
+}
+
+function Get-CompactSandboxGuidance(
+    [string]$SandboxName,
+    [string]$BaseDir = $PSScriptRoot
+) {
+    $setYaml = Get-RepoTextFile -RelativePath "set.yaml" -BaseDir $BaseDir
+    if (-not $setYaml) { return $null }
+    $m = [regex]::Match(
+        $setYaml,
+        '(?im)^([ \t]*)<!--\s*my-pi:guidance start\s*-->[ \t]*\r?\n([\s\S]*?)\r?\n\1<!--\s*my-pi:guidance end\s*-->[ \t]*$'
+    )
+    if (-not $m.Success) { return $null }
+    $indent = $m.Groups[1].Value
+    $lines = $m.Groups[2].Value -split "\r?\n" | ForEach-Object {
+        if ($indent -and $_.StartsWith($indent)) { $_.Substring($indent.Length) } else { $_ }
+    }
+    $body = ($lines -join "`n").Trim()
+    if (-not $body) { return $null }
+    if ($SandboxName) {
+        $body = [regex]::Replace($body, '\$\{SANDBOX_NAME\}|\$SANDBOX_NAME\b', [System.Text.RegularExpressions.MatchEvaluator]{ param($x) $SandboxName })
+    }
+    return @(
+        '<!-- sbx:guidance start -->',
+        '<!-- my-pi:guidance start -->',
+        $body,
+        '<!-- my-pi:guidance end -->',
+        '<!-- sbx:guidance end -->'
+    ) -join "`n"
+}
+
 function Ensure-SandboxSystemPrompt(
     [string]$SandboxName,
     [string]$BaseDir = $PSScriptRoot
 ) {
-    $localSystemMd = if ($BaseDir) { Join-Path (Join-Path $BaseDir "pi-config") "SYSTEM.md" } else { "" }
-    $systemMdText = $null
-    if ($localSystemMd -and (Test-Path -LiteralPath $localSystemMd)) {
-        $systemMdText = ([System.IO.File]::ReadAllText($localSystemMd, [System.Text.Encoding]::UTF8)) -replace "`r`n", "`n"
-    } else {
-        try {
-            $resp = Invoke-WebRequest -UseBasicParsing -Uri "https://raw.githubusercontent.com/zubtsov/docker-sbx-my-pi/main/pi-config/SYSTEM.md"
-            $systemMdText = ([string]$resp.Content) -replace "`r`n", "`n"
-        } catch {
-            $systemMdText = @'
+    $systemMdText = Get-RepoTextFile -RelativePath "pi-config/SYSTEM.md" -BaseDir $BaseDir
+    if (-not $systemMdText) {
+        $systemMdText = @'
 <rules>
 - Use `read`/`edit`/`write` for files, `bash` (`rg`, `fd`) for commands/search, and `codemode` to batch independent tool calls.
 </rules>
 '@ -replace "`r`n", "`n"
-        }
     }
-    $compactGuidance = @'
-<!-- sbx:guidance start -->
-## Sandbox Environment
-- Persistent env: append exports to `/etc/sandbox-persistent.sh` (never shell completions); use `bash -lc` if `PATH` looks stale.
-- Host commands: always substitute `$SANDBOX_NAME` (never placeholders).
-- Network: outbound HTTP 403s come from the sandbox firewall; read the response body and tell the user the required host `sbx policy` action. Reach host localhost services via `host.docker.internal:<port>`.
-- Expose services: bind `0.0.0.0` and ask the user to run `sbx port publish $SANDBOX_NAME <port>:<port>`.
-- Git & auth: HTTPS Git/GitHub and LLM API auth are proxy-injected (ignore `gh auth status`, never print API sentinels or run `pi auth login`). Commit/push directly from the sandbox; workspace is host-mounted (clone mode only if `/run/sandbox/source` exists).
-- Packages & skills: install packages with passwordless `sudo apt-get update && sudo apt-get install -y <pkg>`; skills live in `~/.agents/skills`.
-- Web browsing: use `host-browser` MCP (host Chrome CDP), never launch an in-sandbox browser. On CAPTCHA/bot checks, never click them -- keep the tab open, ask the user to verify, and continue other work in new tabs. Reject, minimize or at least accept cookie pop-ups.
-<!-- sbx:guidance end -->
-'@ -replace "`r`n", "`n"
+    $compactGuidance = Get-CompactSandboxGuidance -SandboxName $SandboxName -BaseDir $BaseDir
     $payload = [ordered]@{
         systemMd = $systemMdText
-        guidance = $compactGuidance.Trim().Replace(' -- ', " $([char]0x2014) ")
+        guidance = if ($compactGuidance) { $compactGuidance } else { "" }
     } | ConvertTo-Json -Compress
     $payloadB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($payload))
     $nodeScript = @"
@@ -599,10 +616,10 @@ if (cfg.systemMd && !fs.existsSync(systemMdPath)) {
 // (preserving markers and any user text outside them).
 const agentsPath = path.join(agentDir, "AGENTS.md");
 const re = /<!--\s*sbx:guidance start\s*-->[\s\S]*?<!--\s*sbx:guidance end\s*-->/i;
-if (fs.existsSync(agentsPath)) {
+if (cfg.guidance && fs.existsSync(agentsPath)) {
   const cur = fs.readFileSync(agentsPath, "utf8");
   if (re.test(cur)) {
-    const next = cur.replace(re, cfg.guidance);
+    const next = cur.replace(re, () => cfg.guidance);
     if (next !== cur) {
       fs.writeFileSync(agentsPath, next.endsWith("\n") ? next : next + "\n", "utf8");
       changes.push("AGENTS.md");
