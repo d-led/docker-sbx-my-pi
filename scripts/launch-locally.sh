@@ -122,6 +122,7 @@ POLICY_PRESET="${POLICY_PRESET:-balanced}"
 POLICY_ALLOW="${POLICY_ALLOW:-$MODEL_PROVIDER_HOST}"
 
 PI_WEB="${PI_WEB:-1}"
+PI_WEB_PDF_PROXY="${PI_WEB_PDF_PROXY:-1}"
 PI_WEB_PORT="${PI_WEB_PORT:-30141}"
 UI_PORT="${UI_PORT:-$PI_WEB_PORT}"
 PI_WEB_LOG="${PI_WEB_LOG:-${TMPDIR:-/tmp}/my-pi-piweb-$SANDBOX.log}"
@@ -371,14 +372,29 @@ ensure_pi_web() {
     return
   fi
   log "Starting Pi Web in sandbox '$SANDBOX' ($UI_PORT -> $PI_WEB_PORT)"
+  local pdf_proxy="/home/agent/.local/bin/pi-web-pdf-proxy.mjs"
+  local use_pdf_proxy=0
+  if [ "$PI_WEB_PDF_PROXY" != "0" ] && sbx exec --no-progress "$SANDBOX" test -f "$pdf_proxy" >/dev/null 2>&1; then
+    use_pdf_proxy=1
+    sbx exec --no-progress "$SANDBOX" node "$pdf_proxy" stop --port "$PI_WEB_PORT" >/dev/null 2>&1 || true
+  fi
   sbx exec --no-progress "$SANDBOX" pi-web stop --port "$PI_WEB_PORT" >/dev/null 2>&1 || true
   mkdir -p "$(dirname "$PI_WEB_LOG")"
-  nohup sbx exec --no-progress "$SANDBOX" env \
-    PI_WEB_HOSTNAME=0.0.0.0 PORT="$PI_WEB_PORT" \
-    PI_WEB_NO_OPEN=1 PI_WEB_SKIP_VERSION_CHECK=1 \
-    PI_WEB_ALLOWED_HOSTS="$PI_WEB_ALLOWED_HOSTS" \
-    pi-web --port "$PI_WEB_PORT" --hostname 0.0.0.0 --no-open \
-    </dev/null >"$PI_WEB_LOG" 2>&1 &
+  if [ "$use_pdf_proxy" = "1" ]; then
+    nohup sbx exec --no-progress "$SANDBOX" env \
+      PI_WEB_HOSTNAME=0.0.0.0 PORT="$PI_WEB_PORT" \
+      PI_WEB_NO_OPEN=1 PI_WEB_SKIP_VERSION_CHECK=1 \
+      PI_WEB_ALLOWED_HOSTS="$PI_WEB_ALLOWED_HOSTS" \
+      node "$pdf_proxy" --port "$PI_WEB_PORT" --hostname 0.0.0.0 --no-open \
+      </dev/null >"$PI_WEB_LOG" 2>&1 &
+  else
+    nohup sbx exec --no-progress "$SANDBOX" env \
+      PI_WEB_HOSTNAME=0.0.0.0 PORT="$PI_WEB_PORT" \
+      PI_WEB_NO_OPEN=1 PI_WEB_SKIP_VERSION_CHECK=1 \
+      PI_WEB_ALLOWED_HOSTS="$PI_WEB_ALLOWED_HOSTS" \
+      pi-web --port "$PI_WEB_PORT" --hostname 0.0.0.0 --no-open \
+      </dev/null >"$PI_WEB_LOG" 2>&1 &
+  fi
   sbx port publish "$SANDBOX" "${UI_PORT}:${PI_WEB_PORT}/tcp4" >/dev/null
   local _
   for _ in $(seq 1 60); do

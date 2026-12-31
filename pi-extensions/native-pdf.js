@@ -14,6 +14,7 @@
  * the maximum attached PDF size.
  */
 
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -97,6 +98,24 @@ export function extractMarkerPaths(text) {
   return found;
 }
 
+export function getPdfStageRoot() {
+  const configured = String(process.env.PI_NATIVE_PDF_STAGE_DIR || "").trim();
+  return configured ? path.resolve(configured) : path.join(os.tmpdir(), "pi-native-pdf");
+}
+
+export function getCwdStageBucket(cwd) {
+  return crypto
+    .createHash("sha256")
+    .update(path.resolve(String(cwd || process.cwd())))
+    .digest("hex")
+    .slice(0, 16);
+}
+
+function isPathInsideDir(baseDir, targetPath) {
+  const rel = path.relative(path.resolve(baseDir), path.resolve(targetPath));
+  return Boolean(rel) && !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+
 export function resolveCandidatePath(rawPath, cwd) {
   let p = String(rawPath || "").trim();
   if (!p) return null;
@@ -107,8 +126,19 @@ export function resolveCandidatePath(rawPath, cwd) {
   return path.isAbsolute(p) ? path.normalize(p) : path.resolve(cwd || process.cwd(), p);
 }
 
-export function loadPdfFile(rawPath, cwd, maxBytes = getMaxPdfBytes()) {
+export function resolveStagedPdfPath(rawPath, cwd, stageRoot = getPdfStageRoot()) {
   const absPath = resolveCandidatePath(rawPath, cwd);
+  if (!absPath || !absPath.toLowerCase().endsWith(".pdf")) return null;
+  const baseCwd = path.resolve(cwd || process.cwd());
+  const rel = path.relative(baseCwd, absPath);
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return null;
+  const bucketDir = path.join(stageRoot, getCwdStageBucket(baseCwd));
+  const stagedAbs = path.resolve(bucketDir, rel);
+  if (!isPathInsideDir(bucketDir, stagedAbs)) return null;
+  return stagedAbs;
+}
+
+function loadPdfFromExactPath(absPath, maxBytes, enforceParentDir = null) {
   if (!absPath || !absPath.toLowerCase().endsWith(".pdf")) return null;
   let stat;
   try {
@@ -118,16 +148,28 @@ export function loadPdfFile(rawPath, cwd, maxBytes = getMaxPdfBytes()) {
   }
   if (!stat.isFile() || stat.size <= 0 || stat.size > maxBytes) return null;
 
-  const cached = pdfCache.get(absPath);
+  let resolvedPath = absPath;
+  if (enforceParentDir) {
+    try {
+      const realBase = fs.realpathSync(enforceParentDir);
+      const realTarget = fs.realpathSync(absPath);
+      if (!isPathInsideDir(realBase, realTarget)) return null;
+      resolvedPath = realTarget;
+    } catch {
+      return null;
+    }
+  }
+
+  const cached = pdfCache.get(resolvedPath);
   if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
-    pdfCache.delete(absPath);
-    pdfCache.set(absPath, cached);
+    pdfCache.delete(resolvedPath);
+    pdfCache.set(resolvedPath, cached);
     return cached;
   }
 
   let buf;
   try {
-    buf = fs.readFileSync(absPath);
+    buf = fs.readFileSync(resolvedPath);
   } catch {
     return null;
   }
@@ -136,18 +178,30 @@ export function loadPdfFile(rawPath, cwd, maxBytes = getMaxPdfBytes()) {
   }
 
   const entry = {
-    absPath,
-    filename: path.basename(absPath),
+    absPath: resolvedPath,
+    filename: path.basename(resolvedPath),
     size: stat.size,
     mtimeMs: stat.mtimeMs,
     base64: buf.toString("base64"),
   };
-  pdfCache.set(absPath, entry);
+  pdfCache.set(resolvedPath, entry);
   while (pdfCache.size > MAX_CACHE_ENTRIES) {
     const oldest = pdfCache.keys().next().value;
     pdfCache.delete(oldest);
   }
   return entry;
+}
+
+export function loadPdfFile(rawPath, cwd, maxBytes = getMaxPdfBytes()) {
+  const absPath = resolveCandidatePath(rawPath, cwd);
+  const direct = loadPdfFromExactPath(absPath, maxBytes);
+  if (direct) return direct;
+
+  const stageRoot = getPdfStageRoot();
+  const stagedPath = resolveStagedPdfPath(rawPath, cwd, stageRoot);
+  if (!stagedPath) return null;
+  const bucketDir = path.join(stageRoot, getCwdStageBucket(cwd || process.cwd()));
+  return loadPdfFromExactPath(stagedPath, maxBytes, bucketDir);
 }
 
 function makeProviderPdfBlock(api, pdf) {
@@ -205,19 +259,29 @@ function parseToolArgsObject(rawArgs) {
   return null;
 }
 
-function resolveReadPdfPath(rawArgs, cwd) {
+function resolveReadPdfPaths(rawArgs, cwd) {
   const args = parseToolArgsObject(rawArgs);
   const rawPath = args?.path;
   if (typeof rawPath !== "string" || !rawPath.toLowerCase().endsWith(".pdf")) return null;
-  return resolveCandidatePath(rawPath, cwd);
+  const allowed = new Set();
+  const direct = resolveCandidatePath(rawPath, cwd);
+  if (direct) allowed.add(direct);
+  const staged = resolveStagedPdfPath(rawPath, cwd);
+  if (staged) {
+    allowed.add(staged);
+    try {
+      allowed.add(fs.realpathSync(staged));
+    } catch {}
+  }
+  return allowed.size > 0 ? allowed : null;
 }
 
-function extractTrustedReadMarkerPath(text, expectedAbsPath, cwd) {
-  if (typeof text !== "string" || !expectedAbsPath) return null;
+function extractTrustedReadMarkerPath(text, expectedAbsPaths, cwd) {
+  if (typeof text !== "string" || !expectedAbsPaths || expectedAbsPaths.size === 0) return null;
   const m = TRUSTED_READ_MARKER_RE.exec(text);
   if (!m) return null;
   const markedAbs = resolveCandidatePath(m[1], cwd);
-  if (!markedAbs || markedAbs !== expectedAbsPath) return null;
+  if (!markedAbs || !expectedAbsPaths.has(markedAbs)) return null;
   return markedAbs;
 }
 
@@ -291,7 +355,7 @@ export function attachPdfsToPayload(payload, api, cwd) {
     const readPdfCalls = new Map();
     for (const item of payload.input) {
       if (item?.type === "function_call" && item.name === "read" && item.call_id) {
-        const expected = resolveReadPdfPath(item.arguments, cwd);
+        const expected = resolveReadPdfPaths(item.arguments, cwd);
         if (expected) readPdfCalls.set(item.call_id, expected);
       }
     }
@@ -368,7 +432,7 @@ export function attachPdfsToPayload(payload, api, cwd) {
       if (msg?.role !== "assistant" || !Array.isArray(msg.content)) continue;
       for (const block of msg.content) {
         if (block?.type === "tool_use" && block.name === "read" && block.id) {
-          const expected = resolveReadPdfPath(block.input, cwd);
+          const expected = resolveReadPdfPaths(block.input, cwd);
           if (expected) readPdfCalls.set(block.id, expected);
         }
       }
@@ -455,9 +519,9 @@ export function attachPdfsToPayload(payload, api, cwd) {
       for (const part of turn.parts) {
         const fc = part?.functionCall;
         if (fc?.name === "read") {
-          const expected = resolveReadPdfPath(fc.args, cwd);
+          const expected = resolveReadPdfPaths(fc.args, cwd);
           if (expected) {
-            readPdfPaths.add(expected);
+            for (const p of expected) readPdfPaths.add(p);
             if (fc.id) readPdfCallsById.set(fc.id, expected);
           }
         }
@@ -485,7 +549,7 @@ export function attachPdfsToPayload(payload, api, cwd) {
             if (!m) continue;
             const markedAbs = resolveCandidatePath(m[1], cwd);
             if (!markedAbs) continue;
-            if (expectedById ? markedAbs !== expectedById : !readPdfPaths.has(markedAbs)) continue;
+            if (expectedById ? !expectedById.has(markedAbs) : !readPdfPaths.has(markedAbs)) continue;
             const pdf = loadPdfFile(markedAbs, cwd);
             if (pdf && !seen.has(pdf.absPath)) {
               seen.add(pdf.absPath);
@@ -509,7 +573,7 @@ export function attachPdfsToPayload(payload, api, cwd) {
       if (msg?.role !== "assistant" || !Array.isArray(msg.tool_calls)) continue;
       for (const tc of msg.tool_calls) {
         if (tc?.function?.name === "read" && tc.id) {
-          const expected = resolveReadPdfPath(tc.function.arguments, cwd);
+          const expected = resolveReadPdfPaths(tc.function.arguments, cwd);
           if (expected) readPdfCalls.set(tc.id, expected);
         }
       }
@@ -609,10 +673,33 @@ export default function nativePdfExtension(pi) {
   });
 
   pi.on("tool_result", (event, ctx) => {
-    if (event.toolName !== "read" || event.isError) return undefined;
+    if (event.toolName !== "read") return undefined;
     if (!supportsNativePdf(ctx.model)) return undefined;
     const rawPath = event.input?.path;
     if (typeof rawPath !== "string" || !rawPath.toLowerCase().endsWith(".pdf")) return undefined;
+
+    if (event.isError) {
+      // Only recover ENOENT for staged PDFs that were intentionally diverted out of cwd.
+      const directPath = resolveCandidatePath(rawPath, ctx.cwd);
+      if (directPath && fs.existsSync(directPath)) return undefined;
+      const stageRoot = getPdfStageRoot();
+      const stagedPath = resolveStagedPdfPath(rawPath, ctx.cwd, stageRoot);
+      if (!stagedPath) return undefined;
+      const bucketDir = path.join(stageRoot, getCwdStageBucket(ctx.cwd || process.cwd()));
+      const pdf = loadPdfFromExactPath(stagedPath, getMaxPdfBytes(), bucketDir);
+      if (!pdf) return undefined;
+      const sizeKb = Math.max(1, Math.round(pdf.size / 1024));
+      return {
+        isError: false,
+        content: [
+          {
+            type: "text",
+            text: `[native-pdf: ${pdf.absPath}]\nPDF "${pdf.filename}" (${sizeKb} KB) is attached natively to your model input. Inspect its pages, text, tables, and visuals directly without running Python or shell PDF parsers.`,
+          },
+        ],
+      };
+    }
+
     const pdf = loadPdfFile(rawPath, ctx.cwd);
     if (!pdf) return undefined;
     const sizeKb = Math.max(1, Math.round(pdf.size / 1024));

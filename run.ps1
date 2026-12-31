@@ -309,6 +309,20 @@ function Test-PiWebReachable([int]$HostPort) {
     }
 }
 
+function Test-PiWebHasPdfProxy([int]$HostPort) {
+    if ($HostPort -le 0) { return $false }
+    try {
+        $resp = Invoke-WebRequest -UseBasicParsing -Uri "http://127.0.0.1:$HostPort/" -TimeoutSec 2 -ErrorAction Stop
+        return ($resp.Headers["X-My-Pi-Pdf-Proxy"] -eq "1")
+    } catch {
+        $webResp = $_.Exception.Response
+        if ($webResp -and $webResp.Headers) {
+            return ($webResp.Headers["X-My-Pi-Pdf-Proxy"] -eq "1")
+        }
+        return $false
+    }
+}
+
 function Get-DockerContainerInfo([string]$DockerExe, [string]$Name) {
     if (-not $Name) { return $null }
     $prev = $ErrorActionPreference
@@ -757,6 +771,64 @@ process.stdout.write(changes.join(",") + "\n");
     } finally {
         $proc.Dispose()
     }
+}
+
+function Ensure-SandboxPiWebPdfProxy(
+    [string]$SandboxName,
+    [string]$BaseDir = $PSScriptRoot
+) {
+    $text = Get-RepoTextFile -RelativePath "pi-web-pdf-proxy.mjs" -BaseDir $BaseDir
+    if (-not $text) {
+        Write-Warning "Could not fetch pi-web-pdf-proxy.mjs for sandbox '$SandboxName'."
+        return $false
+    }
+    $b64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($text))
+    $nodeScript = @"
+const fs = require("fs");
+const path = require("path");
+const os = require("os");
+const target = path.join(os.homedir(), ".local", "bin", "pi-web-pdf-proxy.mjs");
+const desired = Buffer.from("$b64", "base64");
+let existing = null;
+try { existing = fs.readFileSync(target); } catch {}
+if (!existing || !existing.equals(desired)) {
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  fs.writeFileSync(target, desired);
+  fs.chmodSync(target, 0o755);
+  process.stdout.write("updated\n");
+} else {
+  process.stdout.write("ok\n");
+}
+"@ -replace "`r`n", "`n"
+    $sbxExe = (Get-Command sbx).Source
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $sbxExe
+    $psi.Arguments = ((@("exec", "-i", "--no-progress", $SandboxName, "bash", "-lc", "node") | ForEach-Object { Format-Win32Arg $_ }) -join " ")
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    try {
+        $scriptBytes = [System.Text.Encoding]::UTF8.GetBytes($nodeScript)
+        $proc.StandardInput.BaseStream.Write($scriptBytes, 0, $scriptBytes.Length)
+        $proc.StandardInput.BaseStream.Flush()
+        $proc.StandardInput.BaseStream.Close()
+        $errTask = $proc.StandardError.ReadToEndAsync()
+        $out = $proc.StandardOutput.ReadToEnd()
+        $err = $errTask.GetAwaiter().GetResult()
+        $proc.WaitForExit()
+        if ($proc.ExitCode -ne 0) {
+            Write-Warning "Could not sync pi-web-pdf-proxy.mjs to sandbox '$SandboxName' (exit $($proc.ExitCode)): $($err.Trim())"
+            return $false
+        } elseif ($out.Trim() -eq "updated") {
+            Write-Host "Updated pi-web-pdf-proxy.mjs in sandbox '$SandboxName'."
+            return $true
+        }
+    } finally {
+        $proc.Dispose()
+    }
+    return $false
 }
 
 function Ensure-SandboxPiExtensions(
@@ -1449,6 +1521,7 @@ foreach ($policyTarget in $policyTargets) {
 Ensure-SandboxHostBrowserMcp -SandboxName $Sandbox -CdpPort $BrowserPort -JsWaitTimeoutSec $JsWaitTimeout -JsWaitQuietSec $JsWaitQuiet
 Ensure-SandboxSystemPrompt -SandboxName $Sandbox
 Ensure-SandboxPiExtensions -SandboxName $Sandbox
+$pdfProxyUpdated = Ensure-SandboxPiWebPdfProxy -SandboxName $Sandbox
 
 $dockerExe = (Get-Command docker).Source
 $sbxExe = (Get-Command sbx).Source
@@ -1612,14 +1685,19 @@ try {
         }
     }
 
-    # 2. Attach to already-running @agegr/pi-web inside the sandbox if reachable, else start and publish fresh.
+    # 2. Attach to already-running @agegr/pi-web (via PDF proxy) inside the sandbox if reachable, else start and publish fresh.
+    $wantPdfProxy = ($env:PI_WEB_PDF_PROXY -ne "0")
     $piWebHostPort = 0
     $sandboxEntry = Get-SandboxEntry -Name $Sandbox
-    if ($sandboxEntry -and $sandboxEntry.status -ieq "running" -and $sandboxEntry.ports) {
+    if (-not $pdfProxyUpdated -and $sandboxEntry -and $sandboxEntry.status -ieq "running" -and $sandboxEntry.ports) {
         $existingPorts = @($sandboxEntry.ports | Where-Object { [int]$_.sandbox_port -eq $PiWebPort })
         foreach ($ep in $existingPorts) {
             $candidatePort = [int]$ep.host_port
             if ($candidatePort -gt 0 -and (Test-PiWebReachable -HostPort $candidatePort)) {
+                if ($wantPdfProxy -and -not (Test-PiWebHasPdfProxy -HostPort $candidatePort)) {
+                    Write-Host "Restarting pi-web in sandbox '$Sandbox' to enable the PDF staging proxy..."
+                    break
+                }
                 $piWebHostPort = $candidatePort
                 Write-Host "Attaching to running pi-web in sandbox '$Sandbox' (127.0.0.1:$piWebHostPort -> sandbox:$PiWebPort)."
                 $sessionState.piWebHostPort = [int]$piWebHostPort
@@ -1647,10 +1725,15 @@ try {
         }
 
         $piWebBin = Resolve-SandboxPiWebBin -SandboxName $Sandbox
+        $pdfProxyPath = "/home/agent/.local/bin/pi-web-pdf-proxy.mjs"
+        $usePdfProxy = $wantPdfProxy -and ((Invoke-NativeQuiet -FilePath $sbxExe -Arguments @("exec", "--no-progress", $Sandbox, "test", "-f", $pdfProxyPath)) -eq 0)
+        if ($usePdfProxy) {
+            $null = Invoke-NativeQuiet -FilePath $sbxExe -Arguments @("exec", "--no-progress", $Sandbox, "node", $pdfProxyPath, "stop", "--pi-web-bin", $piWebBin, "--port", "$PiWebPort")
+        }
         $null = Invoke-NativeQuiet -FilePath $sbxExe -Arguments @("exec", "--no-progress", $Sandbox, $piWebBin, "stop", "--port", "$PiWebPort")
         $piWebHostPort = Get-FreeLoopbackPort -PreferredPort $PiWebPort
         Write-Host "Starting pi-web inside sandbox '$Sandbox' (127.0.0.1:$piWebHostPort -> sandbox:$PiWebPort)..."
-        $piWebProc = Start-BackgroundHostProcess -FilePath $sbxExe -ArgumentList @(
+        $piWebExecArgs = @(
             "exec", "--no-progress", $Sandbox,
             "env",
             "PI_WEB_HOSTNAME=0.0.0.0",
@@ -1658,9 +1741,14 @@ try {
             "PI_WEB_NO_OPEN=1",
             "PI_WEB_SKIP_VERSION_CHECK=1",
             "PI_WEB_ALLOWED_HOSTS=127.0.0.1,localhost,host.docker.internal",
-            "PI_WEB_APP_NAME=Pi Web Voice",
-            $piWebBin, "--port", "$PiWebPort", "--hostname", "0.0.0.0", "--no-open"
+            "PI_WEB_APP_NAME=Pi Web Voice"
         )
+        if ($usePdfProxy) {
+            $piWebExecArgs += @("node", $pdfProxyPath, "--pi-web-bin", $piWebBin, "--port", "$PiWebPort", "--hostname", "0.0.0.0", "--no-open")
+        } else {
+            $piWebExecArgs += @($piWebBin, "--port", "$PiWebPort", "--hostname", "0.0.0.0", "--no-open")
+        }
+        $piWebProc = Start-BackgroundHostProcess -FilePath $sbxExe -ArgumentList $piWebExecArgs
         $children += $piWebProc
         $sessionState.piWebHostPort = [int]$piWebHostPort
         $sessionState.childPids = @($children | ForEach-Object { [int]$_.Id })

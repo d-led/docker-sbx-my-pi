@@ -32,6 +32,7 @@ jobs:
           const yaml = fs.readFileSync("set.yaml", "utf8").replace(/\r\n/g, "\n");
           const checks = [
             ["HOST_BROWSER_CDP_MCP_EOF", "host-browser-cdp-mcp.mjs"],
+            ["PI_WEB_PDF_PROXY_EOF", "pi-web-pdf-proxy.mjs"],
             ["SANDBOX_PROMPT_EXT_EOF", "pi-extensions/sandbox-prompt.js"],
             ["NATIVE_PDF_EXT_EOF", "pi-extensions/native-pdf.js"],
           ];
