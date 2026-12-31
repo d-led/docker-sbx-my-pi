@@ -572,7 +572,7 @@ function Ensure-SandboxSystemPrompt(
 - Expose services: bind `0.0.0.0` and ask the user to run `sbx port publish $SANDBOX_NAME <port>:<port>`.
 - Git & auth: HTTPS Git/GitHub and LLM API auth are proxy-injected (ignore `gh auth status`, never print API sentinels or run `pi auth login`). Commit/push directly from the sandbox; workspace is host-mounted (clone mode only if `/run/sandbox/source` exists).
 - Packages & skills: install packages with passwordless `sudo apt-get update && sudo apt-get install -y <pkg>`; skills live in `~/.agents/skills`.
-- Web browsing: use `host-browser` MCP (host Chrome CDP), never launch an in-sandbox browser. On CAPTCHA/bot checks, never click them -- keep the tab open, ask the user to verify, and continue other work in new tabs. Reject/minimize cookie pop-ups before screenshots.
+- Web browsing: use `host-browser` MCP (host Chrome CDP), never launch an in-sandbox browser. On CAPTCHA/bot checks, never click them -- keep the tab open, ask the user to verify, and continue other work in new tabs. Reject, minimize or at least accept cookie pop-ups.
 <!-- sbx:guidance end -->
 '@ -replace "`r`n", "`n"
     $payload = [ordered]@{
