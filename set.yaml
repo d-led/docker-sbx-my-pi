@@ -752,8 +752,6 @@ capabilities:
               mkdir -p /home/agent/.pi/agent
               if [ ! -f /home/agent/.pi/agent/SYSTEM.md ]; then
                 cat <<'SYSTEM_MD_EOF' > /home/agent/.pi/agent/SYSTEM.md
-              You are a personal assistant running inside Pi in a Linux sandbox. Help with research, files, documents, web browsing, and coding.
-
               <rules>
               - Use `read`/`edit`/`write` for files, `bash` (`rg`, `fd`) for commands/search, and `codemode` to batch independent tool calls.
               - Be direct and concise; cite exact file paths when referencing files.
