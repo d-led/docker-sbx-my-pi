@@ -54,7 +54,7 @@ Modular repositories involved in this stack:
 | **Pi Web Mixin** | [`zubtsov/docker-sbx-pi-web`](https://github.com/zubtsov/docker-sbx-pi-web) | MIT | `ghcr.io/zubtsov/sbx-pi-web:latest` (pre-baked `@agegr/pi-web`) |
 | **Local Speech Server** | [`zubtsov/local-speech-server`](https://github.com/zubtsov/local-speech-server) | MIT | `ghcr.io/zubtsov/local-speech-server:latest` GPU-capable EN/DE/RU STT (`tinyasr`, `faster-whisper`) & TTS (`piper` incl. `en_GB-jarvis-high`, `kartoffel-nano`) (`:7900`) |
 | **Pi Web Voice Gateway** | [`zubtsov/pi-web-voice`](https://github.com/zubtsov/pi-web-voice) | MIT | `ghcr.io/zubtsov/pi-web-voice:latest` Voice Dock reverse-proxy gateway (`:7860`) |
-| **TinyASR Windows Binaries** | [`zubtsov/tinyasr`](https://github.com/zubtsov/tinyasr) | Apache-2.0 | Fork of [`dkaraush/tinyasr`](https://github.com/dkaraush/tinyasr) publishing MSVC x64 `tinyasr.dll` GitHub Releases |
+| **TinyASR Fork (Windows x64 binaries + source)** | [`zubtsov/tinyasr`](https://github.com/zubtsov/tinyasr) | Apache-2.0 | Fork of [`dkaraush/tinyasr`](https://github.com/dkaraush/tinyasr): source used to build the speech container's `libtinyasr.so`, plus MSVC x64 `tinyasr.dll` GitHub Releases for native Windows runs |
 
 ## Architecture (C4)
 
