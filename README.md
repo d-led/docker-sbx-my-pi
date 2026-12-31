@@ -334,7 +334,7 @@ scripts/build-image.sh
 
 Overrides: `REGISTRY` (default `ghcr.io/zubtsov`), `IMAGE` (`my-pi`), `TAG` (`latest`), `PLATFORMS` (`linux/amd64,linux/arm64`), `PUSH` (`1`; `0` loads a single platform locally with `--load`), `BUILDER` (auto-creates `sbx-kit` with the `docker-container` driver and OCI export support), `DESCRIPTOR` (`set.yaml`), `CONTEXT` (repo root), `EXTRA_ARGS`.
 
-The [publish workflow](.github/workflows/publish.yml) builds and pushes only from `main`: it rebuilds the pinned pi-web mixin to `ghcr.io/zubtsov/sbx-pi-web:latest`, then the kit set to `ghcr.io/zubtsov/my-pi:latest`.
+The [publish workflow](.github/workflows/publish.yml) builds and pushes only from `main`: it publishes the multi-arch kit set to `ghcr.io/zubtsov/my-pi:latest` (and `sha-<sha>`). The `ghcr.io/zubtsov/sbx-pi-web:latest` mixin is published from [`zubtsov/docker-sbx-pi-web`](https://github.com/zubtsov/docker-sbx-pi-web).
 
 ## Adding more mixins
 

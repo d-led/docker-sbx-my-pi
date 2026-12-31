@@ -15,7 +15,6 @@ concurrency:
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository_owner }}/my-pi
-  PI_WEB_MIXIN_REF: 2856dedebbe1916158a0cda93e04653bed29e38e
 
 jobs:
   validate:
@@ -78,22 +77,6 @@ jobs:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Check out pi-web mixin (pinned)
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: zubtsov/docker-sbx-pi-web
-          ref: ${{ env.PI_WEB_MIXIN_REF }}
-          path: pi-web-mixin
-
-      - name: Build and push pi-web mixin
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: ./pi-web-mixin
-          file: ./pi-web-mixin/pi-web.yaml
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ env.REGISTRY }}/${{ github.repository_owner }}/sbx-pi-web:latest
 
       - name: Extract image tags and labels
         id: meta
