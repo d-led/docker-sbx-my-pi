@@ -1,4 +1,4 @@
-﻿# Public MIT one-liner launcher for the composed my-pi bundle (host requires Docker & Chrome only):
+# Public MIT one-liner launcher for the composed my-pi bundle (host requires Docker & Chrome only):
 #   * ghcr.io/zubtsov/my-pi:latest               (docker.io/sbx/pi + sbx-pi-web + in-sandbox chrome-devtools-mcp CDP wrapper)
 #   * Vanilla Windows Chrome                     (visible host Chrome listening on CDP --remote-debugging-port=9222)
 #   * ghcr.io/zubtsov/local-speech-server:latest (thin CPU container on :7900; voice models downloaded once into shared named volume)
@@ -574,12 +574,12 @@ You are a personal assistant running inside Pi in a Linux sandbox. Help with res
 - Expose services: bind `0.0.0.0` and ask the user to run `sbx port publish $SANDBOX_NAME <port>:<port>`.
 - Git & auth: HTTPS Git/GitHub and LLM API auth are proxy-injected (ignore `gh auth status`, never print API sentinels or run `pi auth login`). Commit/push directly from the sandbox; workspace is host-mounted (clone mode only if `/run/sandbox/source` exists).
 - Packages & skills: install packages with passwordless `sudo apt-get update && sudo apt-get install -y <pkg>`; skills live in `~/.agents/skills`.
-- Web browsing: use `host-browser` MCP (host Chrome CDP), never launch an in-sandbox browser. On CAPTCHA/bot checks, never click them — keep the tab open, ask the user to verify, and continue other work in new tabs. Reject/minimize cookie pop-ups before screenshots.
+- Web browsing: use `host-browser` MCP (host Chrome CDP), never launch an in-sandbox browser. On CAPTCHA/bot checks, never click them -- keep the tab open, ask the user to verify, and continue other work in new tabs. Reject/minimize cookie pop-ups before screenshots.
 <!-- sbx:guidance end -->
 '@ -replace "`r`n", "`n"
     $payload = [ordered]@{
         systemMd = $systemMdText
-        guidance = $compactGuidance.Trim()
+        guidance = $compactGuidance.Trim().Replace(' -- ', " $([char]0x2014) ")
     } | ConvertTo-Json -Compress
     $payloadB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($payload))
     $nodeScript = @"
