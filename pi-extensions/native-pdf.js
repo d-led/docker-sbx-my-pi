@@ -454,12 +454,30 @@ export function attachPdfsToPayload(payload, api, cwd) {
   return undefined;
 }
 
+export function syncNativePdfSection(options, model) {
+  if (!options || typeof options !== "object") return false;
+  if (options.forceSystemPrompt !== undefined) return false;
+  if (!options.sections || typeof options.sections !== "object") {
+    options.sections = {};
+  }
+  if (supportsNativePdf(model)) {
+    if (options.sections.native_pdf !== SYSTEM_NOTE) {
+      options.sections.native_pdf = SYSTEM_NOTE;
+      return true;
+    }
+    return false;
+  }
+  if (options.sections.native_pdf !== undefined) {
+    delete options.sections.native_pdf;
+    return true;
+  }
+  return false;
+}
+
 export default function nativePdfExtension(pi) {
   pi.on("before_agent_start", (event, ctx) => {
-    if (!supportsNativePdf(ctx.model)) return undefined;
-    const current = typeof event.systemPrompt === "string" ? event.systemPrompt : "";
-    if (!current || current.includes("Native PDF support is active:")) return undefined;
-    return { systemPrompt: `${current}\n\n${SYSTEM_NOTE}` };
+    syncNativePdfSection(event.systemPromptOptions, ctx.model);
+    return undefined;
   });
 
   pi.on("tool_result", (event, ctx) => {

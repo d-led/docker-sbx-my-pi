@@ -1,4 +1,4 @@
-# Public MIT one-liner launcher for the composed my-pi bundle (host requires Docker & Chrome only):
+﻿# Public MIT one-liner launcher for the composed my-pi bundle (host requires Docker & Chrome only):
 #   * ghcr.io/zubtsov/my-pi:latest               (docker.io/sbx/pi + sbx-pi-web + in-sandbox chrome-devtools-mcp CDP wrapper)
 #   * Vanilla Windows Chrome                     (visible host Chrome listening on CDP --remote-debugging-port=9222)
 #   * ghcr.io/zubtsov/local-speech-server:latest (thin CPU container on :7900; voice models downloaded once into shared named volume)
@@ -542,20 +542,125 @@ process.stdout.write(changed ? "migrated\n" : "ok\n");
     }
 }
 
+function Ensure-SandboxSystemPrompt(
+    [string]$SandboxName,
+    [string]$BaseDir = $PSScriptRoot
+) {
+    $localSystemMd = if ($BaseDir) { Join-Path (Join-Path $BaseDir "pi-config") "SYSTEM.md" } else { "" }
+    $systemMdText = $null
+    if ($localSystemMd -and (Test-Path -LiteralPath $localSystemMd)) {
+        $systemMdText = ([System.IO.File]::ReadAllText($localSystemMd, [System.Text.Encoding]::UTF8)) -replace "`r`n", "`n"
+    } else {
+        try {
+            $resp = Invoke-WebRequest -UseBasicParsing -Uri "https://raw.githubusercontent.com/zubtsov/docker-sbx-my-pi/main/pi-config/SYSTEM.md"
+            $systemMdText = ([string]$resp.Content) -replace "`r`n", "`n"
+        } catch {
+            $systemMdText = @'
+You are a personal assistant running inside Pi in a Linux sandbox. Help with research, files, documents, web browsing, and coding.
+
+<rules>
+- Use `read`/`edit`/`write` for files, `bash` (`rg`, `fd`) for commands/search, and `codemode` to batch independent tool calls.
+- Be direct and concise; cite exact file paths when referencing files.
+</rules>
+'@ -replace "`r`n", "`n"
+        }
+    }
+    $compactGuidance = @'
+<!-- sbx:guidance start -->
+## Sandbox Environment
+- Persistent env: append exports to `/etc/sandbox-persistent.sh` (never shell completions); use `bash -lc` if `PATH` looks stale.
+- Host commands: always substitute `$SANDBOX_NAME` (never placeholders).
+- Network: outbound HTTP 403s come from the sandbox firewall; read the response body and tell the user the required host `sbx policy` action. Reach host localhost services via `host.docker.internal:<port>`.
+- Expose services: bind `0.0.0.0` and ask the user to run `sbx port publish $SANDBOX_NAME <port>:<port>`.
+- Git & auth: HTTPS Git/GitHub and LLM API auth are proxy-injected (ignore `gh auth status`, never print API sentinels or run `pi auth login`). Commit/push directly from the sandbox; workspace is host-mounted (clone mode only if `/run/sandbox/source` exists).
+- Packages & skills: install packages with passwordless `sudo apt-get update && sudo apt-get install -y <pkg>`; skills live in `~/.agents/skills`.
+- Web browsing: use `host-browser` MCP (host Chrome CDP), never launch an in-sandbox browser. On CAPTCHA/bot checks, never click them — keep the tab open, ask the user to verify, and continue other work in new tabs. Reject/minimize cookie pop-ups before screenshots.
+<!-- sbx:guidance end -->
+'@ -replace "`r`n", "`n"
+    $payload = [ordered]@{
+        systemMd = $systemMdText
+        guidance = $compactGuidance.Trim()
+    } | ConvertTo-Json -Compress
+    $payloadB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($payload))
+    $nodeScript = @"
+const fs = require("fs");
+const path = require("path");
+const os = require("os");
+const agentDir = path.join(os.homedir(), ".pi", "agent");
+fs.mkdirSync(agentDir, { recursive: true });
+const cfg = JSON.parse(Buffer.from("$payloadB64", "base64").toString("utf8"));
+const changes = [];
+
+// Seed ~/.pi/agent/SYSTEM.md once; never overwrite user edits.
+const systemMdPath = path.join(agentDir, "SYSTEM.md");
+if (cfg.systemMd && !fs.existsSync(systemMdPath)) {
+  fs.writeFileSync(systemMdPath, cfg.systemMd.endsWith("\n") ? cfg.systemMd : cfg.systemMd + "\n", "utf8");
+  changes.push("SYSTEM.md");
+}
+
+// Compact Docker Sandbox's auto-injected sbx:guidance block in ~/.pi/agent/AGENTS.md in-place
+// (preserving markers and any user text outside them).
+const agentsPath = path.join(agentDir, "AGENTS.md");
+const re = /<!--\s*sbx:guidance start\s*-->[\s\S]*?<!--\s*sbx:guidance end\s*-->/i;
+if (fs.existsSync(agentsPath)) {
+  const cur = fs.readFileSync(agentsPath, "utf8");
+  if (re.test(cur)) {
+    const next = cur.replace(re, cfg.guidance);
+    if (next !== cur) {
+      fs.writeFileSync(agentsPath, next.endsWith("\n") ? next : next + "\n", "utf8");
+      changes.push("AGENTS.md");
+    }
+  }
+}
+
+process.stdout.write(changes.join(",") + "\n");
+"@ -replace "`r`n", "`n"
+    $sbxExe = (Get-Command sbx).Source
+    $safeSandbox = $SandboxName.Replace('"', '\"')
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $sbxExe
+    $psi.Arguments = "exec -i --no-progress `"$safeSandbox`" bash -lc `"node`""
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    try {
+        $scriptBytes = [System.Text.Encoding]::UTF8.GetBytes($nodeScript)
+        $proc.StandardInput.BaseStream.Write($scriptBytes, 0, $scriptBytes.Length)
+        $proc.StandardInput.BaseStream.Flush()
+        $proc.StandardInput.BaseStream.Close()
+        $errTask = $proc.StandardError.ReadToEndAsync()
+        $out = $proc.StandardOutput.ReadToEnd()
+        $err = $errTask.GetAwaiter().GetResult()
+        $proc.WaitForExit()
+        if ($proc.ExitCode -ne 0) {
+            Write-Warning "Could not sync Pi system prompt files to sandbox '$SandboxName' (exit $($proc.ExitCode)): $($err.Trim())"
+        } elseif ($out.Trim()) {
+            Write-Host "Updated Pi system prompt files in sandbox '$SandboxName': $($out.Trim())."
+        }
+    } finally {
+        $proc.Dispose()
+    }
+}
+
 function Ensure-SandboxPiExtensions(
     [string]$SandboxName,
-    [string[]]$ExtensionNames = @("compact-system-prompt.js", "native-pdf.js")
+    [string[]]$ExtensionNames = @("compact-system-prompt.js", "native-pdf.js"),
+    [string]$BaseDir = $PSScriptRoot
 ) {
     $files = @()
     foreach ($extName in $ExtensionNames) {
-        $localPath = if ($PSScriptRoot) { Join-Path (Join-Path $PSScriptRoot "pi-extensions") $extName } else { "" }
+        $localPath = if ($BaseDir) { Join-Path (Join-Path $BaseDir "pi-extensions") $extName } else { "" }
         $bytes = $null
         if ($localPath -and (Test-Path -LiteralPath $localPath)) {
-            $bytes = [System.IO.File]::ReadAllBytes($localPath)
+            $text = ([System.IO.File]::ReadAllText($localPath, [System.Text.Encoding]::UTF8)) -replace "`r`n", "`n"
+            $bytes = [System.Text.Encoding]::UTF8.GetBytes($text)
         } else {
             try {
                 $resp = Invoke-WebRequest -UseBasicParsing -Uri "https://raw.githubusercontent.com/zubtsov/docker-sbx-my-pi/main/pi-extensions/$extName"
-                $bytes = [System.Text.Encoding]::UTF8.GetBytes([string]$resp.Content)
+                $text = ([string]$resp.Content) -replace "`r`n", "`n"
+                $bytes = [System.Text.Encoding]::UTF8.GetBytes($text)
             } catch {
                 Write-Warning "Could not fetch Pi extension '$extName' for sandbox '$SandboxName'."
                 continue
@@ -1216,6 +1321,7 @@ foreach ($policyTarget in @("localhost:$BrowserPort", "registry.npmjs.org")) {
 }
 
 Ensure-SandboxHostBrowserMcp -SandboxName $Sandbox -CdpPort $BrowserPort -JsWaitTimeoutSec $JsWaitTimeout -JsWaitQuietSec $JsWaitQuiet
+Ensure-SandboxSystemPrompt -SandboxName $Sandbox
 Ensure-SandboxPiExtensions -SandboxName $Sandbox
 
 $dockerExe = (Get-Command docker).Source

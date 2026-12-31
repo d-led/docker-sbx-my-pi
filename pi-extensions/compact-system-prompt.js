@@ -1,26 +1,24 @@
 /**
- * Pi extension: Compact Personal-Assistant System Prompt
+ * Pi extension: Compact Sandbox Guidance & Extension Rules
  *
- * Compresses Pi's default coding-harness boilerplate (~2.4 KB) and Docker Sandbox's
- * auto-injected ~/.pi/agent/AGENTS.md guidance (~20.7 KB covering .NET Aspire, nvm,
- * sdkman, IPv6 dual-stack, etc.) into a concise personal-assistant system prompt
- * (~1.6 KB total, saving ~5,000+ tokens on every session).
+ * Works alongside Pi's native ~/.pi/agent/SYSTEM.md and compacted ~/.pi/agent/AGENTS.md:
+ *  - Compresses Docker Sandbox's auto-injected `<!-- sbx:guidance start -->...<!-- sbx:guidance end -->`
+ *    block (~20.7 KB) in `contextFiles` in-place if `sbx` ever re-injects or expands it, preserving
+ *    workspace/project AGENTS.md files and any user text outside the markers verbatim.
+ *  - When a custom SYSTEM.md (`customPrompt`) is active, Pi skips `buildRules()`; this extension
+ *    forwards any non-stock third-party `toolGuidelines` / `promptGuidelines` into a structured
+ *    `<extension_rules>` section so third-party extensions keep their guidance.
+ *  - Mutates structured `systemPromptOptions` in-place on `before_agent_start`
+ *    (never returning `{ systemPrompt }` / `forceSystemPrompt`) so pi-web's System panel, `.jsonl`
+ *    transcripts, prompt caching, and sibling hooks like `builtin:mcp` (`<codemode>`) stay accurate.
  *
- * Preserves 100% verbatim:
- *  - Explicit custom SYSTEM.md / --system-prompt overrides (extension becomes a no-op)
- *  - Workspace/project AGENTS.md files and any user text outside sbx:guidance markers
- *  - APPEND_SYSTEM.md (including edits from pi-web-voice's System Prompt tab)
- *  - Active tools, skills, model identity, cwd, and custom/codemode sections
- *
- * Set MY_PI_COMPACT_PROMPT=0 to disable and restore the stock prompt.
+ * Set MY_PI_COMPACT_PROMPT=0 to disable this extension. To restore Pi's stock coding-harness
+ * preamble, remove or rename ~/.pi/agent/SYSTEM.md.
  */
 
 const SBX_GUIDANCE_RE = /<!--\s*sbx:guidance start\s*-->[\s\S]*?<!--\s*sbx:guidance end\s*-->/i;
 
-const COMPACT_PREAMBLE =
-  "You are a personal assistant running inside Pi in a Linux sandbox. Help with research, files, documents, web browsing, and coding.";
-
-const COMPACT_SBX_GUIDANCE = `## Sandbox Environment
+export const COMPACT_SBX_GUIDANCE = `## Sandbox Environment
 - Persistent env: append exports to \`/etc/sandbox-persistent.sh\` (never shell completions); use \`bash -lc\` if \`PATH\` looks stale.
 - Host commands: always substitute \`$SANDBOX_NAME\` (never placeholders).
 - Network: outbound HTTP 403s come from the sandbox firewall; read the response body and tell the user the required host \`sbx policy\` action. Reach host localhost services via \`host.docker.internal:<port>\`.
@@ -52,125 +50,68 @@ export function compressContextFile(file) {
   if (!file || typeof file.content !== "string") return file;
   if (!SBX_GUIDANCE_RE.test(file.content)) return file;
   const compressed = file.content.replace(SBX_GUIDANCE_RE, COMPACT_SBX_GUIDANCE).trim();
-  return { ...file, content: compressed };
+  return compressed === file.content ? file : { ...file, content: compressed };
 }
 
-function renderTools(declaredTools, toolSnippets) {
-  const visible = declaredTools.filter((name) => Boolean(toolSnippets?.[name]));
-  if (!visible.length) return "(none)";
-  return visible.map((name) => `- ${name}: ${toolSnippets[name]}`).join("\n");
-}
-
-function renderCompactRules(declaredTools, toolGuidelines, promptGuidelines) {
-  const rules = [];
-  const seen = new Set();
-  const add = (r) => {
-    const t = String(r || "").trim();
-    if (!t || seen.has(t)) return;
-    seen.add(t);
-    rules.push(t);
-  };
-
-  const has = (t) => declaredTools.includes(t);
-  const fileTools = ["read", "edit", "write"].filter(has);
-  const parts = [];
-  if (fileTools.length) parts.push(`${fileTools.join("/")} for files`);
-  if (has("bash")) parts.push("bash (rg, fd) for commands/search");
-  if (has("codemode")) parts.push("codemode to batch independent tool calls");
-  if (parts.length) add(`Use ${parts.join(", ")}.`);
-
-  add("Be direct and concise; cite exact file paths when referencing files.");
-
-  for (const name of declaredTools) {
-    for (const rule of toolGuidelines?.[name] || []) {
-      if (!isStockRule(rule)) add(rule);
-    }
-  }
-  for (const rule of promptGuidelines || []) {
-    if (!isStockRule(rule)) add(rule);
-  }
-  return rules.map((r) => `- ${r}`).join("\n");
-}
-
-function extractSection(fullPrompt, tag) {
-  if (typeof fullPrompt !== "string") return "";
-  const re = new RegExp(`<${tag}>\\n([\\s\\S]*?)\\n</${tag}>`);
-  const m = re.exec(fullPrompt);
-  return m ? m[1] : "";
-}
-
-export function buildCompactSystemPrompt(options, currentSystemPrompt = "") {
-  if (!options || typeof options !== "object") return undefined;
-  if (options.customPrompt || options.forceSystemPrompt !== undefined) return undefined;
-
+function collectExtraRules(options) {
   const selectedTools = Array.isArray(options.selectedTools) ? options.selectedTools : [];
   const hiddenTools = Array.isArray(options.hiddenTools) ? options.hiddenTools : [];
   const declaredTools = selectedTools.filter((name) => !hiddenTools.includes(name));
-
-  const sections = [COMPACT_PREAMBLE];
-  const pushTag = (name, body) => {
-    const text = String(body || "").trim();
-    if (text) sections.push(`<${name}>\n${text}\n</${name}>`);
+  const rules = [];
+  const seen = new Set();
+  const add = (rule) => {
+    const trimmed = String(rule || "").trim();
+    if (!trimmed || seen.has(trimmed) || isStockRule(trimmed)) return;
+    seen.add(trimmed);
+    rules.push(trimmed);
   };
-
-  pushTag("tools", renderTools(declaredTools, options.toolSnippets));
-  pushTag("rules", renderCompactRules(declaredTools, options.toolGuidelines, options.promptGuidelines));
-
-  if (options.appendSystemPrompt && String(options.appendSystemPrompt).trim()) {
-    pushTag("addendum", options.appendSystemPrompt);
+  for (const name of declaredTools) {
+    for (const rule of options.toolGuidelines?.[name] || []) add(rule);
   }
+  for (const rule of options.promptGuidelines || []) add(rule);
+  return rules;
+}
 
-  const contextFiles = Array.isArray(options.contextFiles)
-    ? options.contextFiles.map(compressContextFile).filter((f) => f && String(f.content || "").trim())
-    : [];
-  if (contextFiles.length) {
-    const rendered = contextFiles
-      .map(({ path: p, content }) => `<project_instructions path="${p}">\n${content}\n</project_instructions>`)
-      .join("\n\n");
-    pushTag("project_context", rendered);
-  }
+export function compactSystemPromptOptions(options) {
+  if (!options || typeof options !== "object") return false;
+  if (options.forceSystemPrompt !== undefined) return false;
 
-  // Preserve Pi's formatted <skills> section if present in the built prompt.
-  const skillsSection = extractSection(currentSystemPrompt, "skills");
-  if (skillsSection) {
-    pushTag("skills", skillsSection);
-  }
+  let changed = false;
 
-  if (options.model) {
-    const { id, name, provider } = options.model;
-    const details = name === id ? `provider: ${provider}` : `id: ${id}, provider: ${provider}`;
-    pushTag("model", `You are powered by ${name} (${details}).`);
-  }
-
-  if (options.cwd) {
-    pushTag("cwd", String(options.cwd).replace(/\\/g, "/"));
-  }
-
-  if (options.sections && typeof options.sections === "object") {
-    for (const [name, content] of Object.entries(options.sections)) {
-      if (content) pushTag(name, content);
+  if (Array.isArray(options.contextFiles)) {
+    for (let i = 0; i < options.contextFiles.length; i++) {
+      const next = compressContextFile(options.contextFiles[i]);
+      if (next !== options.contextFiles[i]) {
+        options.contextFiles[i] = next;
+        changed = true;
+      }
     }
   }
 
-  // Preserve any note appended by an earlier extension (e.g. native-pdf.js).
-  const nativePdfLine =
-    typeof currentSystemPrompt === "string"
-      ? currentSystemPrompt
-          .split("\n")
-          .find((l) => l.startsWith("Native PDF support is active:"))
-      : "";
-  if (nativePdfLine) {
-    sections.push(nativePdfLine);
+  if (options.customPrompt) {
+    if (!options.sections || typeof options.sections !== "object") {
+      options.sections = {};
+    }
+    const extraRules = collectExtraRules(options);
+    if (extraRules.length > 0) {
+      const rendered = extraRules.map((r) => `- ${r}`).join("\n");
+      if (options.sections.extension_rules !== rendered) {
+        options.sections.extension_rules = rendered;
+        changed = true;
+      }
+    } else if (options.sections.extension_rules !== undefined) {
+      delete options.sections.extension_rules;
+      changed = true;
+    }
   }
 
-  return sections.join("\n\n");
+  return changed;
 }
 
 export default function compactSystemPromptExtension(pi) {
   pi.on("before_agent_start", (event) => {
     if (process.env.MY_PI_COMPACT_PROMPT === "0") return undefined;
-    const next = buildCompactSystemPrompt(event.systemPromptOptions, event.systemPrompt);
-    if (!next || next === event.systemPrompt) return undefined;
-    return { systemPrompt: next };
+    compactSystemPromptOptions(event.systemPromptOptions);
+    return undefined;
   });
 }
