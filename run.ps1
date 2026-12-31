@@ -549,51 +549,68 @@ function Get-RepoTextFile(
     }
 }
 
-function Get-CompactSandboxGuidance(
+function Get-SandboxPromptConfig(
     [string]$SandboxName,
     [string]$BaseDir = $PSScriptRoot
 ) {
     $setYaml = Get-RepoTextFile -RelativePath "set.yaml" -BaseDir $BaseDir
-    if (-not $setYaml) { return $null }
+    if (-not $setYaml) {
+        return [pscustomobject]@{ SystemMd = ""; Guidance = "" }
+    }
+
+    $systemMd = ""
+    $sysMatch = [regex]::Match(
+        $setYaml,
+        "(?m)^[ \t]*cat <<'SYSTEM_MD_EOF' > /home/agent/\.pi/agent/SYSTEM\.md[ \t]*\r?\n([\s\S]*?)\r?\n([ \t]*)SYSTEM_MD_EOF[ \t]*$"
+    )
+    if ($sysMatch.Success) {
+        $sysIndent = $sysMatch.Groups[2].Value
+        $sysLines = $sysMatch.Groups[1].Value -split "\r?\n" | ForEach-Object {
+            if ($sysIndent -and $_.StartsWith($sysIndent)) { $_.Substring($sysIndent.Length) } else { $_ }
+        }
+        $systemMd = ($sysLines -join "`n").Trim()
+    }
+
+    $guidance = ""
     $m = [regex]::Match(
         $setYaml,
         '(?im)^([ \t]*)<!--\s*my-pi:guidance start\s*-->[ \t]*\r?\n([\s\S]*?)\r?\n\1<!--\s*my-pi:guidance end\s*-->[ \t]*$'
     )
-    if (-not $m.Success) { return $null }
-    $indent = $m.Groups[1].Value
-    $lines = $m.Groups[2].Value -split "\r?\n" | ForEach-Object {
-        if ($indent -and $_.StartsWith($indent)) { $_.Substring($indent.Length) } else { $_ }
+    if ($m.Success) {
+        $indent = $m.Groups[1].Value
+        $lines = $m.Groups[2].Value -split "\r?\n" | ForEach-Object {
+            if ($indent -and $_.StartsWith($indent)) { $_.Substring($indent.Length) } else { $_ }
+        }
+        $body = ($lines -join "`n").Trim()
+        if ($body) {
+            if ($SandboxName) {
+                $body = [regex]::Replace($body, '\$\{SANDBOX_NAME\}|\$SANDBOX_NAME\b', [System.Text.RegularExpressions.MatchEvaluator]{ param($x) $SandboxName })
+            }
+            $guidance = @(
+                '<!-- sbx:guidance start -->',
+                '<!-- my-pi:guidance start -->',
+                $body,
+                '<!-- my-pi:guidance end -->',
+                '<!-- sbx:guidance end -->'
+            ) -join "`n"
+        }
     }
-    $body = ($lines -join "`n").Trim()
-    if (-not $body) { return $null }
-    if ($SandboxName) {
-        $body = [regex]::Replace($body, '\$\{SANDBOX_NAME\}|\$SANDBOX_NAME\b', [System.Text.RegularExpressions.MatchEvaluator]{ param($x) $SandboxName })
+
+    return [pscustomobject]@{
+        SystemMd = $systemMd
+        Guidance = $guidance
     }
-    return @(
-        '<!-- sbx:guidance start -->',
-        '<!-- my-pi:guidance start -->',
-        $body,
-        '<!-- my-pi:guidance end -->',
-        '<!-- sbx:guidance end -->'
-    ) -join "`n"
 }
 
 function Ensure-SandboxSystemPrompt(
     [string]$SandboxName,
     [string]$BaseDir = $PSScriptRoot
 ) {
-    $systemMdText = Get-RepoTextFile -RelativePath "pi-config/SYSTEM.md" -BaseDir $BaseDir
-    if (-not $systemMdText) {
-        $systemMdText = @'
-<rules>
-- Use `read`/`edit`/`write` for files, `bash` (`rg`, `fd`) for commands/search, and `codemode` to batch independent tool calls.
-</rules>
-'@ -replace "`r`n", "`n"
-    }
-    $compactGuidance = Get-CompactSandboxGuidance -SandboxName $SandboxName -BaseDir $BaseDir
+    $promptCfg = Get-SandboxPromptConfig -SandboxName $SandboxName -BaseDir $BaseDir
+    if (-not $promptCfg.SystemMd -and -not $promptCfg.Guidance) { return }
     $payload = [ordered]@{
-        systemMd = $systemMdText
-        guidance = if ($compactGuidance) { $compactGuidance } else { "" }
+        systemMd = $promptCfg.SystemMd
+        guidance = $promptCfg.Guidance
     } | ConvertTo-Json -Compress
     $payloadB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($payload))
     $nodeScript = @"
@@ -605,14 +622,19 @@ fs.mkdirSync(agentDir, { recursive: true });
 const cfg = JSON.parse(Buffer.from("$payloadB64", "base64").toString("utf8"));
 const changes = [];
 
-// Seed ~/.pi/agent/SYSTEM.md once; never overwrite user edits.
+// Sync replacement ~/.pi/agent/SYSTEM.md from set.yaml.
 const systemMdPath = path.join(agentDir, "SYSTEM.md");
-if (cfg.systemMd && !fs.existsSync(systemMdPath)) {
-  fs.writeFileSync(systemMdPath, cfg.systemMd.endsWith("\n") ? cfg.systemMd : cfg.systemMd + "\n", "utf8");
-  changes.push("SYSTEM.md");
+if (cfg.systemMd) {
+  const desired = cfg.systemMd.endsWith("\n") ? cfg.systemMd : cfg.systemMd + "\n";
+  let cur = null;
+  try { cur = fs.readFileSync(systemMdPath, "utf8"); } catch {}
+  if (cur !== desired) {
+    fs.writeFileSync(systemMdPath, desired, "utf8");
+    changes.push("SYSTEM.md");
+  }
 }
 
-// Compact Docker Sandbox's auto-injected sbx:guidance block in ~/.pi/agent/AGENTS.md in-place
+// Replace Docker Sandbox's auto-injected sbx:guidance block in ~/.pi/agent/AGENTS.md in-place
 // (preserving markers and any user text outside them).
 const agentsPath = path.join(agentDir, "AGENTS.md");
 const re = /<!--\s*sbx:guidance start\s*-->[\s\S]*?<!--\s*sbx:guidance end\s*-->/i;
@@ -660,42 +682,46 @@ process.stdout.write(changes.join(",") + "\n");
 
 function Ensure-SandboxPiExtensions(
     [string]$SandboxName,
-    [string[]]$ExtensionNames = @("compact-system-prompt.js", "native-pdf.js"),
+    [string[]]$ExtensionNames = @("sandbox-prompt.js", "native-pdf.js"),
+    [string[]]$ObsoleteExtensions = @("compact-system-prompt.js"),
     [string]$BaseDir = $PSScriptRoot
 ) {
     $files = @()
     foreach ($extName in $ExtensionNames) {
-        $localPath = if ($BaseDir) { Join-Path (Join-Path $BaseDir "pi-extensions") $extName } else { "" }
-        $bytes = $null
-        if ($localPath -and (Test-Path -LiteralPath $localPath)) {
-            $text = ([System.IO.File]::ReadAllText($localPath, [System.Text.Encoding]::UTF8)) -replace "`r`n", "`n"
-            $bytes = [System.Text.Encoding]::UTF8.GetBytes($text)
-        } else {
-            try {
-                $resp = Invoke-WebRequest -UseBasicParsing -Uri "https://raw.githubusercontent.com/zubtsov/docker-sbx-my-pi/main/pi-extensions/$extName"
-                $text = ([string]$resp.Content) -replace "`r`n", "`n"
-                $bytes = [System.Text.Encoding]::UTF8.GetBytes($text)
-            } catch {
-                Write-Warning "Could not fetch Pi extension '$extName' for sandbox '$SandboxName'."
-                continue
-            }
+        $text = Get-RepoTextFile -RelativePath "pi-extensions/$extName" -BaseDir $BaseDir
+        if (-not $text) {
+            Write-Warning "Could not fetch Pi extension '$extName' for sandbox '$SandboxName'."
+            continue
         }
+        $bytes = [System.Text.Encoding]::UTF8.GetBytes($text)
         $files += [ordered]@{
             name = $extName
             b64  = [Convert]::ToBase64String($bytes)
         }
     }
-    if ($files.Count -eq 0) { return }
-    $payloadB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes(($files | ConvertTo-Json -Compress)))
+    if ($files.Count -eq 0 -and $ObsoleteExtensions.Count -eq 0) { return }
+    $payload = [ordered]@{
+        files    = $files
+        obsolete = $ObsoleteExtensions
+    } | ConvertTo-Json -Compress -Depth 4
+    $payloadB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($payload))
     $nodeScript = @"
 const fs = require("fs");
 const path = require("path");
 const os = require("os");
 const extDir = path.join(os.homedir(), ".pi", "agent", "extensions");
 fs.mkdirSync(extDir, { recursive: true });
-const raw = JSON.parse(Buffer.from("$payloadB64", "base64").toString("utf8"));
-const items = Array.isArray(raw) ? raw : [raw];
+const cfg = JSON.parse(Buffer.from("$payloadB64", "base64").toString("utf8"));
+const items = Array.isArray(cfg.files) ? cfg.files : (cfg.files ? [cfg.files] : []);
+const obsolete = Array.isArray(cfg.obsolete) ? cfg.obsolete : (cfg.obsolete ? [cfg.obsolete] : []);
 const updated = [];
+for (const oldName of obsolete) {
+  const oldPath = path.join(extDir, path.basename(oldName));
+  if (fs.existsSync(oldPath)) {
+    fs.unlinkSync(oldPath);
+    updated.push("-" + path.basename(oldName));
+  }
+}
 for (const item of items) {
   const target = path.join(extDir, path.basename(item.name));
   const desired = Buffer.from(item.b64, "base64");

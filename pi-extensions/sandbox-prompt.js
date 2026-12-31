@@ -1,22 +1,20 @@
 /**
- * Pi extension: Compact Sandbox Guidance & Extension Rules
+ * Pi extension: Sandbox Prompt & Extension Rules
  *
- * Works alongside Pi's native ~/.pi/agent/SYSTEM.md and compacted ~/.pi/agent/AGENTS.md:
- *  - Compresses Docker Sandbox's auto-injected `sbx:guidance` block (~20.7 KB) in `contextFiles`
- *    in-place if `sbx` ever re-injects or expands it, preserving workspace/project AGENTS.md files
- *    and any user text outside the markers verbatim.
- *  - Maintains the user-level prompt in a single place (`set.yaml`'s `agent-context@2`, wrapped in
- *    `my-pi:guidance` markers): extracts it from `AGENTS.md` (falling back to the built kit
- *    descriptor `/usr/share/sandbox/kit/set/kit.yaml`) and interpolates `${SANDBOX_NAME}` at runtime.
- *  - When a custom SYSTEM.md (`customPrompt`) is active, Pi skips `buildRules()`; this extension
- *    forwards any non-stock third-party `toolGuidelines` / `promptGuidelines` into a structured
- *    `<extension_rules>` section so third-party extensions keep their guidance.
+ * Works alongside ~/.pi/agent/SYSTEM.md (which replaces Pi's stock system prompt) and
+ * ~/.pi/agent/AGENTS.md (which replaces Docker Sandbox's auto-injected `sbx:guidance` block):
+ *  - Maintains the user-level sandbox guidance in one place (`set.yaml`'s `agent-context@2`,
+ *    wrapped in `my-pi:guidance` markers): replaces any `sbx:guidance` block in `contextFiles`
+ *    at runtime (falling back to `/usr/share/sandbox/kit/set/kit.yaml`), strips HTML comment
+ *    markers, and interpolates `${SANDBOX_NAME}` while preserving user text outside the markers.
+ *  - Because replacing the system prompt via `SYSTEM.md` (`customPrompt`) causes Pi to skip
+ *    `buildRules()`, forwards any non-stock third-party `toolGuidelines` / `promptGuidelines`
+ *    into a structured `<extension_rules>` section so third-party extensions keep their guidance.
  *  - Mutates structured `systemPromptOptions` in-place on `before_agent_start`
  *    (never returning `{ systemPrompt }` / `forceSystemPrompt`) so pi-web's System panel, `.jsonl`
  *    transcripts, prompt caching, and sibling hooks like `builtin:mcp` (`<codemode>`) stay accurate.
  *
- * Set MY_PI_COMPACT_PROMPT=0 to disable this extension. To restore Pi's stock coding-harness
- * preamble, remove or rename ~/.pi/agent/SYSTEM.md.
+ * Set MY_PI_SANDBOX_PROMPT=0 to disable this extension.
  */
 
 import fs from "node:fs";
@@ -112,7 +110,7 @@ function isStockRule(rule) {
   return STOCK_RULE_PREFIXES.some((p) => trimmed.startsWith(p));
 }
 
-export function compressContextFile(
+export function replaceSandboxGuidance(
   file,
   { kitPath = DEFAULT_KIT_PATH, sandboxName = process.env.SANDBOX_NAME } = {}
 ) {
@@ -153,7 +151,7 @@ function collectExtraRules(options) {
   return rules;
 }
 
-export function compactSystemPromptOptions(options) {
+export function applySandboxPromptOptions(options) {
   if (!options || typeof options !== "object") return false;
   if (options.forceSystemPrompt !== undefined) return false;
 
@@ -161,7 +159,7 @@ export function compactSystemPromptOptions(options) {
 
   if (Array.isArray(options.contextFiles)) {
     for (let i = 0; i < options.contextFiles.length; i++) {
-      const next = compressContextFile(options.contextFiles[i]);
+      const next = replaceSandboxGuidance(options.contextFiles[i]);
       if (next !== options.contextFiles[i]) {
         options.contextFiles[i] = next;
         changed = true;
@@ -189,10 +187,10 @@ export function compactSystemPromptOptions(options) {
   return changed;
 }
 
-export default function compactSystemPromptExtension(pi) {
+export default function sandboxPromptExtension(pi) {
   pi.on("before_agent_start", (event) => {
-    if (process.env.MY_PI_COMPACT_PROMPT === "0") return undefined;
-    compactSystemPromptOptions(event.systemPromptOptions);
+    if (process.env.MY_PI_SANDBOX_PROMPT === "0") return undefined;
+    applySandboxPromptOptions(event.systemPromptOptions);
     return undefined;
   });
 }
