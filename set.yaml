@@ -744,6 +744,7 @@ capabilities:
               }
               HOST_BROWSER_CDP_MCP_EOF
               chmod +x /home/agent/.local/bin/host-browser-cdp-mcp.mjs
+              chown agent:agent /home/agent/.local/bin/host-browser-cdp-mcp.mjs
         - description: Seed native Pi SYSTEM.md and compact sandbox guidance in AGENTS.md
           command:
             - sh
@@ -756,6 +757,7 @@ capabilities:
               - Use `read`/`edit`/`write` for files, `bash` (`rg`, `fd`) for commands/search, and `codemode` to batch independent tool calls.
               </rules>
               SYSTEM_MD_EOF
+                chown agent:agent /home/agent/.pi/agent/SYSTEM.md
               fi
               node -e '
               const fs = require("fs");
@@ -904,6 +906,7 @@ capabilities:
                 });
               }
               COMPACT_SYSTEM_PROMPT_EXT_EOF
+              chown -R agent:agent /home/agent/.pi/agent/extensions
         - description: Install native multimodal PDF Pi extension
           command:
             - sh
@@ -1417,6 +1420,7 @@ capabilities:
                 });
               }
               NATIVE_PDF_EXT_EOF
+              chown -R agent:agent /home/agent/.pi/agent/extensions
         - description: Register host-browser stdio MCP server for Pi
           command:
             - sh
