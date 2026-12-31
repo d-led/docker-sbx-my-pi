@@ -780,14 +780,11 @@ capabilities:
               import os from "node:os";
               import path from "node:path";
 
-              const SBX_START = "<!-- sbx:" + "guidance start -->";
-              const SBX_END = "<!-- sbx:" + "guidance end -->";
-              const MY_PI_START = "<!-- my-pi:" + "guidance start -->";
-              const MY_PI_END = "<!-- my-pi:" + "guidance end -->";
-
               const SBX_GUIDANCE_RE = /<!--\s*sbx:guidance start\s*-->[\s\S]*?<!--\s*sbx:guidance end\s*-->/i;
               const MY_PI_GUIDANCE_RE =
                 /^([ \t]*)<!--\s*my-pi:guidance start\s*-->[ \t]*\r?\n([\s\S]*?)\r?\n\1<!--\s*my-pi:guidance end\s*-->[ \t]*$/im;
+              const SANDBOX_ENV_SECTION_RE =
+                /^## Sandbox Environment[ \t]*\r?\n[\s\S]*?(?=(?:\r?\n){2,}#{1,2}[ \t]+\S|\r?\n#{1,2}[ \t]+\S|\s*(?![\s\S]))/m;
 
               const DEFAULT_KIT_PATH = "/usr/share/sandbox/kit/set/kit.yaml";
               const DEFAULT_AGENTS_PATH = path.join(os.homedir(), ".pi", "agent", "AGENTS.md");
@@ -830,6 +827,29 @@ capabilities:
                 return template.replace(/\$\{SANDBOX_NAME\}|\$SANDBOX_NAME\b/g, name).trim();
               }
 
+              function replaceGuidanceInText(text, rendered) {
+                if (SBX_GUIDANCE_RE.test(text)) {
+                  const withoutSbx = text.replace(SBX_GUIDANCE_RE, "");
+                  const next = SANDBOX_ENV_SECTION_RE.test(withoutSbx)
+                    ? withoutSbx.replace(SANDBOX_ENV_SECTION_RE, () => rendered)
+                    : text.replace(SBX_GUIDANCE_RE, () => rendered);
+                  return next.replace(/\n{3,}/g, "\n\n").trim();
+                }
+                if (MY_PI_GUIDANCE_RE.test(text)) {
+                  return text
+                    .replace(MY_PI_GUIDANCE_RE, () => rendered)
+                    .replace(/\n{3,}/g, "\n\n")
+                    .trim();
+                }
+                if (SANDBOX_ENV_SECTION_RE.test(text)) {
+                  return text
+                    .replace(SANDBOX_ENV_SECTION_RE, () => rendered)
+                    .replace(/\n{3,}/g, "\n\n")
+                    .trim();
+                }
+                return null;
+              }
+
               export function syncAgentsFile({
                 agentsPath = DEFAULT_AGENTS_PATH,
                 kitPath = DEFAULT_KIT_PATH,
@@ -838,13 +858,21 @@ capabilities:
                 if (!fs.existsSync(agentsPath)) return false;
                 const cur = fs.readFileSync(agentsPath, "utf8");
                 const sbxMatch = SBX_GUIDANCE_RE.exec(cur);
-                if (!sbxMatch) return false;
-                const template = extractMyPiGuidance(sbxMatch[0]) || loadBundledGuidance(kitPath);
+                let template = null;
+                if (sbxMatch) {
+                  template = extractMyPiGuidance(sbxMatch[0]) || loadBundledGuidance(kitPath);
+                } else if (MY_PI_GUIDANCE_RE.test(cur)) {
+                  template = extractMyPiGuidance(cur) || loadBundledGuidance(kitPath);
+                } else if (SANDBOX_ENV_SECTION_RE.test(cur)) {
+                  template = loadBundledGuidance(kitPath);
+                } else {
+                  return false;
+                }
                 if (!template) return false;
                 const rendered = renderGuidance(template, sandboxName);
-                const block = [SBX_START, MY_PI_START, rendered, MY_PI_END, SBX_END].join("\n");
-                const next = cur.replace(SBX_GUIDANCE_RE, () => block);
-                const finalText = next.endsWith("\n") ? next : next + "\n";
+                const next = replaceGuidanceInText(cur, rendered);
+                if (next === null) return false;
+                const finalText = next + "\n";
                 if (finalText === cur) return false;
                 fs.writeFileSync(agentsPath, finalText, "utf8");
                 return true;
@@ -880,13 +908,19 @@ capabilities:
                   const template = extractMyPiGuidance(sbxMatch[0]) || loadBundledGuidance(kitPath);
                   if (!template) return file;
                   const rendered = renderGuidance(template, sandboxName);
-                  content = content.replace(SBX_GUIDANCE_RE, () => rendered).trim();
+                  const next = replaceGuidanceInText(content, rendered);
+                  if (next !== null) content = next;
                 } else if (MY_PI_GUIDANCE_RE.test(content)) {
                   const template = extractMyPiGuidance(content);
                   if (template) {
                     const rendered = renderGuidance(template, sandboxName);
-                    content = content.replace(MY_PI_GUIDANCE_RE, () => rendered).trim();
+                    const next = replaceGuidanceInText(content, rendered);
+                    if (next !== null) content = next;
                   }
+                } else if (SANDBOX_ENV_SECTION_RE.test(content)) {
+                  content = content
+                    .replace(SANDBOX_ENV_SECTION_RE, (section) => renderGuidance(section, sandboxName))
+                    .trim();
                 }
                 return content === file.content ? file : { ...file, content };
               }

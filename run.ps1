@@ -586,13 +586,7 @@ function Get-SandboxPromptConfig(
             if ($SandboxName) {
                 $body = [regex]::Replace($body, '\$\{SANDBOX_NAME\}|\$SANDBOX_NAME\b', [System.Text.RegularExpressions.MatchEvaluator]{ param($x) $SandboxName })
             }
-            $guidance = @(
-                '<!-- sbx:guidance start -->',
-                '<!-- my-pi:guidance start -->',
-                $body,
-                '<!-- my-pi:guidance end -->',
-                '<!-- sbx:guidance end -->'
-            ) -join "`n"
+            $guidance = $body
         }
     }
 
@@ -634,16 +628,30 @@ if (cfg.systemMd) {
   }
 }
 
-// Replace Docker Sandbox's auto-injected sbx:guidance block in ~/.pi/agent/AGENTS.md in-place
-// (preserving markers and any user text outside them).
+// Replace Docker Sandbox's auto-injected sbx:guidance block (or update the existing
+// "## Sandbox Environment" section) in ~/.pi/agent/AGENTS.md without HTML comment markers,
+// preserving any user text outside it.
 const agentsPath = path.join(agentDir, "AGENTS.md");
-const re = /<!--\s*sbx:guidance start\s*-->[\s\S]*?<!--\s*sbx:guidance end\s*-->/i;
+const sbxRe = /<!--\s*sbx:guidance start\s*-->[\s\S]*?<!--\s*sbx:guidance end\s*-->/i;
+const myPiRe = /^([ \t]*)<!--\s*my-pi:guidance start\s*-->[ \t]*\r?\n([\s\S]*?)\r?\n\1<!--\s*my-pi:guidance end\s*-->[ \t]*$/im;
+const sectionRe = /^## Sandbox Environment[ \t]*\r?\n[\s\S]*?(?=(?:\r?\n){2,}#{1,2}[ \t]+\S|\r?\n#{1,2}[ \t]+\S|\s*(?![\s\S]))/m;
 if (cfg.guidance && fs.existsSync(agentsPath)) {
   const cur = fs.readFileSync(agentsPath, "utf8");
-  if (re.test(cur)) {
-    const next = cur.replace(re, () => cfg.guidance);
-    if (next !== cur) {
-      fs.writeFileSync(agentsPath, next.endsWith("\n") ? next : next + "\n", "utf8");
+  let next = null;
+  if (sbxRe.test(cur)) {
+    const withoutSbx = cur.replace(sbxRe, "");
+    next = sectionRe.test(withoutSbx)
+      ? withoutSbx.replace(sectionRe, () => cfg.guidance)
+      : cur.replace(sbxRe, () => cfg.guidance);
+  } else if (myPiRe.test(cur)) {
+    next = cur.replace(myPiRe, () => cfg.guidance);
+  } else if (sectionRe.test(cur)) {
+    next = cur.replace(sectionRe, () => cfg.guidance);
+  }
+  if (next !== null) {
+    const finalText = next.replace(/\n{3,}/g, "\n\n").trim() + "\n";
+    if (finalText !== cur) {
+      fs.writeFileSync(agentsPath, finalText, "utf8");
       changes.push("AGENTS.md");
     }
   }
