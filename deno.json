@@ -1,0 +1,14 @@
+{
+  "$schema": "https://deno.land/x/deno/cli/schemas/config.v1.json",
+  "lint": {
+    "include": [
+      "host-browser-cdp-mcp.mjs",
+      "pi-web-pdf-proxy.mjs",
+      "pi-extensions/native-pdf.js",
+      "pi-extensions/sandbox-prompt.js"
+    ],
+    "rules": {
+      "tags": ["recommended"]
+    }
+  }
+}

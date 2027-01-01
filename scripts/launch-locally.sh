@@ -5,6 +5,8 @@
 #   WORKSPACE         Project directory to mount       (default: current directory)
 #   SANDBOX           Sandbox name                     (default: my-pi)
 #   KIT               Sandbox kit reference/image      (default: ghcr.io/zubtsov/my-pi:latest)
+#   BUILD             1 = build and use the local repository kit instead of KIT (default: 0)
+#   RECREATE          1 = stop/remove the existing sandbox and recreate it from the current image (default: 0)
 #   BROWSER_PORT      Host Chrome CDP port             (default: 9222)
 #   BROWSER_PROFILE   Chrome profile directory         (default: $WORKSPACE/.host-browser)
 #   CHROME_BIN        Chrome executable                (default: auto-detect)
@@ -28,6 +30,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 # shellcheck source=common.sh disable=SC1091
 . "$SCRIPT_DIR/common.sh"
 
@@ -35,8 +38,25 @@ WORKSPACE="${WORKSPACE:-$PWD}"
 [ -d "$WORKSPACE" ] || die "workspace not found: $WORKSPACE"
 WORKSPACE="$(cd "$WORKSPACE" && pwd)"
 
+BUILD="${BUILD:-0}"
+RECREATE="${RECREATE:-0}"
+for arg in "$@"; do
+  case "$arg" in
+    --build) BUILD=1 ;;
+    --recreate) RECREATE=1 ;;
+    *) die "unknown option: $arg" ;;
+  esac
+done
+
 SANDBOX="${SANDBOX:-my-pi}"
-KIT="${KIT:-ghcr.io/zubtsov/my-pi:latest}"
+if [ "$BUILD" = "1" ]; then
+  KIT="$REPO_ROOT"
+else
+  KIT="${KIT:-ghcr.io/zubtsov/my-pi:latest}"
+fi
+if [ -d "$KIT" ]; then
+  KIT="$(cd "$KIT" && pwd)"
+fi
 KIT_ALLOWED_SOURCES="${KIT_ALLOWED_SOURCES:-[\"docker.io/\",\"dhi.io/\",\"ghcr.io/zubtsov/\"]}"
 
 BROWSER_PORT="${BROWSER_PORT:-9222}"
@@ -268,6 +288,10 @@ kit_declares_arg() {
 }
 
 ensure_sandbox() {
+  if [ "$RECREATE" = "1" ] && sandbox_exists; then
+    log "Stopping and removing existing sandbox '$SANDBOX' for a fresh image (RECREATE=1)"
+    sbx rm --force "$SANDBOX" >/dev/null
+  fi
   if sandbox_exists; then
     log "Using existing sandbox '$SANDBOX'"
     if ! sandbox_running; then

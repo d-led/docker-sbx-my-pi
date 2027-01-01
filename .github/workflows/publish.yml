@@ -3,6 +3,7 @@ name: Publish kit set
 on:
   push:
     branches: [main]
+  pull_request:
   workflow_dispatch:
 
 permissions:
@@ -58,9 +59,28 @@ jobs:
           console.log("All embedded files in set.yaml match standalone sources.");
           EOF
 
+      - name: Lint kit args in set.yaml (bare typed args break sbx create)
+        run: node scripts/check-set-yaml.mjs
+
+      - name: Set up Deno
+        uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
+        with:
+          deno-version: v2.9.10
+
+      - name: Lint JavaScript with Deno
+        run: |
+          node --check host-browser-cdp-mcp.mjs
+          node --check pi-web-pdf-proxy.mjs
+          node --check pi-extensions/native-pdf.js
+          node --check pi-extensions/sandbox-prompt.js
+          deno lint
+
+  # Best practice split: pull_request runs `validate` only (lints/tests, read-only token).
+  # Publishing requires a push to main (or a manual dispatch from main) — never a PR build,
+  # including fork PRs where the token is read-only anyway.
   publish:
     needs: validate
-    if: github.ref == 'refs/heads/main'
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: read

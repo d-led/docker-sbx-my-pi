@@ -49,6 +49,7 @@ const HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 
 export function isAllowedCdpHttpPath(rawPath) {
   if (typeof rawPath !== "string" || !rawPath.startsWith("/")) return false;
+  // deno-lint-ignore no-control-regex -- rejecting control chars in a path is the point
   if (/[\r\n\x00-\x1f\x7f\s]/.test(rawPath)) return false;
   const pathname = rawPath.split("?", 1)[0];
   return pathname === "/json" || pathname.startsWith("/json/");
@@ -56,6 +57,7 @@ export function isAllowedCdpHttpPath(rawPath) {
 
 export function isAllowedCdpWsPath(rawPath) {
   if (typeof rawPath !== "string" || !rawPath.startsWith("/")) return false;
+  // deno-lint-ignore no-control-regex -- rejecting control chars in a path is the point
   if (/[\r\n\x00-\x1f\x7f\s]/.test(rawPath)) return false;
   const pathname = rawPath.split("?", 1)[0];
   return pathname.startsWith("/devtools/");
@@ -63,6 +65,7 @@ export function isAllowedCdpWsPath(rawPath) {
 
 function sanitizeHeaderValue(val) {
   const s = Array.isArray(val) ? val.join(", ") : String(val);
+  // deno-lint-ignore no-control-regex -- rejecting control chars in a header is the point
   if (/[\r\n\x00]/.test(s)) return null;
   return s;
 }
@@ -125,7 +128,7 @@ function siteKeyFromUrl(rawUrl, pageId = null) {
       if ((u.protocol === "http:" || u.protocol === "https:") && u.hostname) {
         return u.origin.toLowerCase();
       }
-    } catch {}
+    } catch { /* best effort */ }
   }
   return pageId != null ? `page:${pageId}` : null;
 }
@@ -181,7 +184,7 @@ export function buildJsSettleFunction(maxWaitMs, quietMs) {
     const finish = (reason) => {
       if (settled) return;
       settled = true;
-      try { if (obs) obs.disconnect(); } catch {}
+      try { if (obs) obs.disconnect(); } catch { /* best effort */ }
       if (pollTimer) clearInterval(pollTimer);
       if (hardTimer) clearTimeout(hardTimer);
       resolve({ reason, waitedMs: Date.now() - start });
@@ -199,8 +202,8 @@ export function buildJsSettleFunction(maxWaitMs, quietMs) {
         });
         obs.observe(document.documentElement, { childList: true, characterData: true, subtree: true });
       }
-    } catch {}
-    try { window.addEventListener("load", bump, { once: true }); } catch {}
+    } catch { /* best effort */ }
+    try { window.addEventListener("load", bump, { once: true }); } catch { /* best effort */ }
     hardTimer = setTimeout(() => finish("timeout"), maxWaitMs);
     pollTimer = setInterval(() => {
       const now = Date.now();
@@ -686,7 +689,7 @@ async function main() {
           return;
         }
       }
-    } catch {}
+    } catch { /* best effort */ }
     process.stdout.write(line + "\n");
   });
 
@@ -741,10 +744,10 @@ async function main() {
     internalCalls.clear();
     try {
       child.kill();
-    } catch {}
+    } catch { /* best effort */ }
     try {
       shimServer.close();
-    } catch {}
+    } catch { /* best effort */ }
     process.exit(code);
   };
 

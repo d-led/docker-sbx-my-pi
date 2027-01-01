@@ -60,7 +60,7 @@ export function decodeApiFilesPath(pathname) {
 
 function mkdirSecure(dir) {
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  try { fs.chmodSync(dir, 0o700); } catch {}
+  try { fs.chmodSync(dir, 0o700); } catch { /* best effort */ }
 }
 
 export function stagePdfBuffer(cwd, relPath, buf, stageRoot = getPdfStageRoot()) {
@@ -84,7 +84,7 @@ export function stagePdfBuffer(cwd, relPath, buf, stageRoot = getPdfStageRoot())
     fs.writeFileSync(tmp, buf, { mode: 0o600 });
     fs.renameSync(tmp, target);
   } catch (err) {
-    try { fs.unlinkSync(tmp); } catch {}
+    try { fs.unlinkSync(tmp); } catch { /* best effort */ }
     throw err;
   }
   return target;
@@ -105,7 +105,7 @@ export function findStagedPdfForVirtualPath(virtualAbsPath, stageRoot = getPdfSt
             const real = fs.realpathSync(candidate);
             if (isInside(fs.realpathSync(bucket), real)) return { absPath: real, stat };
           }
-        } catch {}
+        } catch { /* best effort */ }
       }
     }
     const parent = path.dirname(dir);
@@ -258,7 +258,7 @@ async function handleUpload(req, res, url, host, port, stageRoot) {
       if (Array.isArray(d.uploaded)) uploaded.push(...d.uploaded);
       if (Array.isArray(d.skipped)) skipped.push(...d.skipped);
       if (Array.isArray(d.errors)) errors.push(...d.errors);
-    } catch {}
+    } catch { /* best effort */ }
   }
 
   sendJson(res, errors.length ? 207 : 200, { uploaded, skipped, errors });
@@ -327,7 +327,7 @@ async function killPid(pid) {
     try { process.kill(pid, 0); } catch { return; }
     await sleep(100);
   }
-  try { process.kill(pid, "SIGKILL"); } catch {}
+  try { process.kill(pid, "SIGKILL"); } catch { /* best effort */ }
 }
 
 function parseArgs(argv) {
@@ -358,7 +358,7 @@ async function main() {
       if (rec.upstreamPort) await runQuiet(piWebBin, ["stop", "--port", String(rec.upstreamPort)]);
       await killPid(rec.upstreamPid);
       fs.unlinkSync(pidFile(opts.port));
-    } catch {}
+    } catch { /* best effort */ }
     await runQuiet(piWebBin, ["stop", "--port", String(opts.port)]);
     return;
   }
@@ -384,10 +384,10 @@ async function main() {
   const shutdown = (code = 0) => {
     if (closing) return;
     closing = true;
-    try { fs.unlinkSync(pidFile(opts.port)); } catch {}
-    try { proxy?.close(); proxy?.closeAllConnections?.(); } catch {}
-    try { if (child.exitCode === null) child.kill("SIGTERM"); } catch {}
-    setTimeout(() => { try { if (child.exitCode === null) child.kill("SIGKILL"); } catch {} process.exit(code); }, 1500).unref();
+    try { fs.unlinkSync(pidFile(opts.port)); } catch { /* best effort */ }
+    try { proxy?.close(); proxy?.closeAllConnections?.(); } catch { /* best effort */ }
+    try { if (child.exitCode === null) child.kill("SIGTERM"); } catch { /* best effort */ }
+    setTimeout(() => { try { if (child.exitCode === null) child.kill("SIGKILL"); } catch { /* best effort */ } process.exit(code); }, 1500).unref();
   };
   process.on("SIGINT", () => shutdown(0));
   process.on("SIGTERM", () => shutdown(0));
@@ -406,7 +406,7 @@ async function main() {
 
   proxy = createPdfProxyServer({ upstreamPort });
   await new Promise((resolve, reject) => proxy.once("error", reject).listen(opts.port, opts.hostname, resolve));
-  try { fs.writeFileSync(pidFile(opts.port), JSON.stringify({ pid: process.pid, upstreamPid: child.pid, upstreamPort }) + "\n", { mode: 0o600 }); } catch {}
+  try { fs.writeFileSync(pidFile(opts.port), JSON.stringify({ pid: process.pid, upstreamPid: child.pid, upstreamPort }) + "\n", { mode: 0o600 }); } catch { /* best effort */ }
   process.stdout.write(`[pi-web-pdf-proxy] http://${opts.hostname}:${opts.port} -> 127.0.0.1:${upstreamPort} (stage: ${getPdfStageRoot()})\n`);
 }
 

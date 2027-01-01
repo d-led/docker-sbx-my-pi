@@ -111,6 +111,7 @@ capabilities:
 
               export function isAllowedCdpHttpPath(rawPath) {
                 if (typeof rawPath !== "string" || !rawPath.startsWith("/")) return false;
+                // deno-lint-ignore no-control-regex -- rejecting control chars in a path is the point
                 if (/[\r\n\x00-\x1f\x7f\s]/.test(rawPath)) return false;
                 const pathname = rawPath.split("?", 1)[0];
                 return pathname === "/json" || pathname.startsWith("/json/");
@@ -118,6 +119,7 @@ capabilities:
 
               export function isAllowedCdpWsPath(rawPath) {
                 if (typeof rawPath !== "string" || !rawPath.startsWith("/")) return false;
+                // deno-lint-ignore no-control-regex -- rejecting control chars in a path is the point
                 if (/[\r\n\x00-\x1f\x7f\s]/.test(rawPath)) return false;
                 const pathname = rawPath.split("?", 1)[0];
                 return pathname.startsWith("/devtools/");
@@ -125,6 +127,7 @@ capabilities:
 
               function sanitizeHeaderValue(val) {
                 const s = Array.isArray(val) ? val.join(", ") : String(val);
+                // deno-lint-ignore no-control-regex -- rejecting control chars in a header is the point
                 if (/[\r\n\x00]/.test(s)) return null;
                 return s;
               }
@@ -187,7 +190,7 @@ capabilities:
                     if ((u.protocol === "http:" || u.protocol === "https:") && u.hostname) {
                       return u.origin.toLowerCase();
                     }
-                  } catch {}
+                  } catch { /* best effort */ }
                 }
                 return pageId != null ? `page:${pageId}` : null;
               }
@@ -243,7 +246,7 @@ capabilities:
                   const finish = (reason) => {
                     if (settled) return;
                     settled = true;
-                    try { if (obs) obs.disconnect(); } catch {}
+                    try { if (obs) obs.disconnect(); } catch { /* best effort */ }
                     if (pollTimer) clearInterval(pollTimer);
                     if (hardTimer) clearTimeout(hardTimer);
                     resolve({ reason, waitedMs: Date.now() - start });
@@ -261,8 +264,8 @@ capabilities:
                       });
                       obs.observe(document.documentElement, { childList: true, characterData: true, subtree: true });
                     }
-                  } catch {}
-                  try { window.addEventListener("load", bump, { once: true }); } catch {}
+                  } catch { /* best effort */ }
+                  try { window.addEventListener("load", bump, { once: true }); } catch { /* best effort */ }
                   hardTimer = setTimeout(() => finish("timeout"), maxWaitMs);
                   pollTimer = setInterval(() => {
                     const now = Date.now();
@@ -748,7 +751,7 @@ capabilities:
                         return;
                       }
                     }
-                  } catch {}
+                  } catch { /* best effort */ }
                   process.stdout.write(line + "\n");
                 });
 
@@ -803,10 +806,10 @@ capabilities:
                   internalCalls.clear();
                   try {
                     child.kill();
-                  } catch {}
+                  } catch { /* best effort */ }
                   try {
                     shimServer.close();
-                  } catch {}
+                  } catch { /* best effort */ }
                   process.exit(code);
                 };
 
@@ -896,7 +899,7 @@ capabilities:
 
               function mkdirSecure(dir) {
                 fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-                try { fs.chmodSync(dir, 0o700); } catch {}
+                try { fs.chmodSync(dir, 0o700); } catch { /* best effort */ }
               }
 
               export function stagePdfBuffer(cwd, relPath, buf, stageRoot = getPdfStageRoot()) {
@@ -920,7 +923,7 @@ capabilities:
                   fs.writeFileSync(tmp, buf, { mode: 0o600 });
                   fs.renameSync(tmp, target);
                 } catch (err) {
-                  try { fs.unlinkSync(tmp); } catch {}
+                  try { fs.unlinkSync(tmp); } catch { /* best effort */ }
                   throw err;
                 }
                 return target;
@@ -941,7 +944,7 @@ capabilities:
                           const real = fs.realpathSync(candidate);
                           if (isInside(fs.realpathSync(bucket), real)) return { absPath: real, stat };
                         }
-                      } catch {}
+                      } catch { /* best effort */ }
                     }
                   }
                   const parent = path.dirname(dir);
@@ -1094,7 +1097,7 @@ capabilities:
                     if (Array.isArray(d.uploaded)) uploaded.push(...d.uploaded);
                     if (Array.isArray(d.skipped)) skipped.push(...d.skipped);
                     if (Array.isArray(d.errors)) errors.push(...d.errors);
-                  } catch {}
+                  } catch { /* best effort */ }
                 }
 
                 sendJson(res, errors.length ? 207 : 200, { uploaded, skipped, errors });
@@ -1163,7 +1166,7 @@ capabilities:
                   try { process.kill(pid, 0); } catch { return; }
                   await sleep(100);
                 }
-                try { process.kill(pid, "SIGKILL"); } catch {}
+                try { process.kill(pid, "SIGKILL"); } catch { /* best effort */ }
               }
 
               function parseArgs(argv) {
@@ -1194,7 +1197,7 @@ capabilities:
                     if (rec.upstreamPort) await runQuiet(piWebBin, ["stop", "--port", String(rec.upstreamPort)]);
                     await killPid(rec.upstreamPid);
                     fs.unlinkSync(pidFile(opts.port));
-                  } catch {}
+                  } catch { /* best effort */ }
                   await runQuiet(piWebBin, ["stop", "--port", String(opts.port)]);
                   return;
                 }
@@ -1220,10 +1223,10 @@ capabilities:
                 const shutdown = (code = 0) => {
                   if (closing) return;
                   closing = true;
-                  try { fs.unlinkSync(pidFile(opts.port)); } catch {}
-                  try { proxy?.close(); proxy?.closeAllConnections?.(); } catch {}
-                  try { if (child.exitCode === null) child.kill("SIGTERM"); } catch {}
-                  setTimeout(() => { try { if (child.exitCode === null) child.kill("SIGKILL"); } catch {} process.exit(code); }, 1500).unref();
+                  try { fs.unlinkSync(pidFile(opts.port)); } catch { /* best effort */ }
+                  try { proxy?.close(); proxy?.closeAllConnections?.(); } catch { /* best effort */ }
+                  try { if (child.exitCode === null) child.kill("SIGTERM"); } catch { /* best effort */ }
+                  setTimeout(() => { try { if (child.exitCode === null) child.kill("SIGKILL"); } catch { /* best effort */ } process.exit(code); }, 1500).unref();
                 };
                 process.on("SIGINT", () => shutdown(0));
                 process.on("SIGTERM", () => shutdown(0));
@@ -1242,7 +1245,7 @@ capabilities:
 
                 proxy = createPdfProxyServer({ upstreamPort });
                 await new Promise((resolve, reject) => proxy.once("error", reject).listen(opts.port, opts.hostname, resolve));
-                try { fs.writeFileSync(pidFile(opts.port), JSON.stringify({ pid: process.pid, upstreamPid: child.pid, upstreamPort }) + "\n", { mode: 0o600 }); } catch {}
+                try { fs.writeFileSync(pidFile(opts.port), JSON.stringify({ pid: process.pid, upstreamPid: child.pid, upstreamPort }) + "\n", { mode: 0o600 }); } catch { /* best effort */ }
                 process.stdout.write(`[pi-web-pdf-proxy] http://${opts.hostname}:${opts.port} -> 127.0.0.1:${upstreamPort} (stage: ${getPdfStageRoot()})\n`);
               }
 
@@ -1788,7 +1791,7 @@ capabilities:
                   allowed.add(staged);
                   try {
                     allowed.add(fs.realpathSync(staged));
-                  } catch {}
+                  } catch { /* best effort */ }
                 }
                 return allowed.size > 0 ? allowed : null;
               }
@@ -1846,7 +1849,7 @@ capabilities:
                 };
               }
 
-              function hasPdfBlock(items, api, pdf) {
+              function hasPdfBlock(items, _api, pdf) {
                 if (!Array.isArray(items)) return false;
                 return items.some((b) => {
                   if (!b || typeof b !== "object") return false;
@@ -2244,7 +2247,18 @@ capabilities:
             - |
               const fs = require("fs");
               const path = require("path");
-              const [hostPort, delayMin, delayMax, jsTimeout, jsQuiet] = process.argv.slice(1).map((v) => String(v ?? "").trim());
+              const cli = Object.fromEntries(
+                process.argv.slice(1).map((entry) => {
+                  const s = String(entry ?? "").trim();
+                  const sep = s.indexOf("=");
+                  return sep > 0 ? [s.slice(0, sep), s.slice(sep + 1)] : [s, ""];
+                })
+              );
+              const hostPort = cli.host_browser_port ?? "";
+              const delayMin = cli.click_delay_min ?? "";
+              const delayMax = cli.click_delay_max ?? "";
+              const jsTimeout = cli.js_wait_timeout ?? "";
+              const jsQuiet = cli.js_wait_quiet ?? "";
               const portNum = Number(hostPort);
               if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
                 throw new Error("Invalid host_browser_port: " + hostPort);
@@ -2280,8 +2294,8 @@ capabilities:
                 exposure: "direct"
               };
               fs.writeFileSync(p, JSON.stringify(data, null, 2) + "\n", "utf8");
-            - "${{ kit.args.host_browser_port }}"
-            - "${{ kit.args.click_delay_min }}"
-            - "${{ kit.args.click_delay_max }}"
-            - "${{ kit.args.js_wait_timeout }}"
-            - "${{ kit.args.js_wait_quiet }}"
+            - "host_browser_port=${{ kit.args.host_browser_port }}"
+            - "click_delay_min=${{ kit.args.click_delay_min }}"
+            - "click_delay_max=${{ kit.args.click_delay_max }}"
+            - "js_wait_timeout=${{ kit.args.js_wait_timeout }}"
+            - "js_wait_quiet=${{ kit.args.js_wait_quiet }}"
