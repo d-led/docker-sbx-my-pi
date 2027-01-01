@@ -394,6 +394,163 @@ function Get-DockerContainerInfo([string]$DockerExe, [string]$Name) {
     return $null
 }
 
+function Get-DockerImageInfo([string]$DockerExe, [string]$ImageRef) {
+    if (-not $ImageRef) { return $null }
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $raw = (& $DockerExe image inspect $ImageRef 2>$null) -join ""
+        if ($LASTEXITCODE -ne 0 -or -not $raw -or -not $raw.Trim().StartsWith("[")) {
+            return $null
+        }
+        $arr = $raw | ConvertFrom-Json
+        if ($arr -and $arr.Count -gt 0) { return $arr[0] }
+    } catch {
+        return $null
+    } finally {
+        $ErrorActionPreference = $prev
+    }
+    return $null
+}
+
+function Get-HostComponentsJson(
+    [string]$DockerExe,
+    [string]$SbxExe,
+    [string]$SandboxName,
+    [string]$KitRef,
+    [string]$BaseDir = $PSScriptRoot
+) {
+    $components = [ordered]@{}
+
+    $kitImg = Get-DockerImageInfo -DockerExe $DockerExe -ImageRef $KitRef
+    $kitLabels = if ($kitImg -and $kitImg.Config -and $kitImg.Config.Labels) { $kitImg.Config.Labels } else { $null }
+
+    $setYamlVersion = ""
+    if ($BaseDir) {
+        $setYamlPath = Join-Path $BaseDir "set.yaml"
+        if (Test-Path -LiteralPath $setYamlPath) {
+            try {
+                $m = [regex]::Match([System.IO.File]::ReadAllText($setYamlPath, [System.Text.Encoding]::UTF8), '(?m)^version:\s*["'']?([^"''\r\n]+)["'']?\s*$')
+                if ($m.Success) { $setYamlVersion = $m.Groups[1].Value.Trim() }
+            } catch {}
+        }
+    }
+
+    $myPiDigest = ""
+    if ($kitImg -and $kitImg.RepoDigests -and $kitImg.RepoDigests.Count -gt 0) {
+        $firstDigest = [string]$kitImg.RepoDigests[0]
+        if ($firstDigest -match '@(sha256:[0-9a-fA-F]+)$') { $myPiDigest = $Matches[1] }
+    }
+    $myPi = [ordered]@{
+        label        = "My-Pi Sandbox Kit"
+        status       = "ok"
+        docker_image = $KitRef
+        repo_url     = "https://github.com/zubtsov/docker-sbx-my-pi"
+        pipeline_url = "https://github.com/zubtsov/docker-sbx-my-pi/actions/workflows/publish.yml"
+    }
+    if ($setYamlVersion) { $myPi.version = $setYamlVersion }
+    if ($myPiDigest) { $myPi.docker_digest = $myPiDigest }
+    if ($kitImg -and $kitImg.Created) { $myPi.built_at = [string]$kitImg.Created }
+    $components["my-pi"] = $myPi
+
+    if ($kitLabels) {
+        $ociSource = [string]$kitLabels."org.opencontainers.image.source"
+        $ociRev = [string]$kitLabels."org.opencontainers.image.revision"
+        $ociCreated = [string]$kitLabels."org.opencontainers.image.created"
+        $ociVersion = [string]$kitLabels."org.opencontainers.image.version"
+        if ($ociSource -match 'docker-sbx-pi-web') {
+            $mixin = [ordered]@{
+                label        = "Pi Web Mixin (sbx-pi-web)"
+                status       = "ok"
+                docker_image = "ghcr.io/zubtsov/sbx-pi-web"
+                repo_url     = "https://github.com/zubtsov/docker-sbx-pi-web"
+                pipeline_url = "https://github.com/zubtsov/docker-sbx-pi-web/actions/workflows/publish.yml"
+            }
+            if ($ociRev) { $mixin.git_commit = $ociRev }
+            if ($ociCreated) { $mixin.built_at = $ociCreated }
+            if ($ociVersion) { $mixin.docker_tag = $ociVersion }
+            $components["sbx-pi-web"] = $mixin
+        }
+    }
+
+    $piWebVer = ""
+    $piAgentVer = ""
+    if ($SandboxName -and $SbxExe) {
+        $prev = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+            $probeScript = @'
+const fs = require("fs");
+const path = require("path");
+const os = require("os");
+let v = "";
+for (const f of [
+  "/opt/pi-web/node_modules/@agegr/pi-web/package.json",
+  path.join(os.homedir(), ".pi-web-voice-pi-web/node_modules/@agegr/pi-web/package.json")
+]) {
+  try {
+    v = JSON.parse(fs.readFileSync(f, "utf8")).version || "";
+    if (v) break;
+  } catch {}
+}
+process.stdout.write(v);
+'@
+            $probeRes = Invoke-SandboxNodeScript -SandboxName $SandboxName -Script $probeScript
+            if ($probeRes.ExitCode -eq 0 -and $probeRes.StdOut) { $piWebVer = $probeRes.StdOut.Trim() }
+            $piOut = & $SbxExe exec --no-progress $SandboxName pi --version 2>$null
+            if ($LASTEXITCODE -eq 0 -and $piOut) { $piAgentVer = (($piOut -join "").Trim()) }
+        } catch {} finally {
+            $ErrorActionPreference = $prev
+        }
+    }
+    if (-not $piAgentVer -and $kitLabels) {
+        $piAgentVer = [string]$kitLabels."com.docker.dhi.version"
+    }
+    if ($piWebVer) {
+        $components["pi-web"] = [ordered]@{
+            label    = "@agegr/pi-web"
+            status   = "ok"
+            version  = $piWebVer
+            repo_url = "https://www.npmjs.com/package/@agegr/pi-web"
+        }
+    }
+    if ($piAgentVer) {
+        $components["pi-agent"] = [ordered]@{
+            label   = "Pi Coding Agent"
+            status  = "ok"
+            version = $piAgentVer
+        }
+    }
+
+    $launcherCommit = ""
+    $launcherRef = ""
+    if ($BaseDir -and (Test-Path -LiteralPath (Join-Path $BaseDir ".git"))) {
+        $prev = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+            $c = (& git -C $BaseDir rev-parse HEAD 2>$null) -join ""
+            if ($LASTEXITCODE -eq 0 -and $c) { $launcherCommit = $c.Trim() }
+            $r = (& git -C $BaseDir rev-parse --abbrev-ref HEAD 2>$null) -join ""
+            if ($LASTEXITCODE -eq 0 -and $r) { $launcherRef = $r.Trim() }
+        } catch {} finally {
+            $ErrorActionPreference = $prev
+        }
+    }
+    $launcher = [ordered]@{
+        label        = "Host Launcher (docker-sbx-my-pi)"
+        status       = "ok"
+        build_source = if ($launcherCommit) { "source" } else { "remote" }
+        repo_url     = "https://github.com/zubtsov/docker-sbx-my-pi"
+        pipeline_url = "https://github.com/zubtsov/docker-sbx-my-pi/actions/workflows/publish.yml"
+    }
+    if ($setYamlVersion) { $launcher.version = $setYamlVersion }
+    if ($launcherCommit) { $launcher.git_commit = $launcherCommit }
+    if ($launcherRef -and $launcherRef -ne "HEAD") { $launcher.git_ref = $launcherRef }
+    $components["docker-sbx-my-pi"] = $launcher
+
+    return ($components | ConvertTo-Json -Depth 6 -Compress)
+}
+
 function Test-DockerContainerRunning([string]$DockerExe, [string]$Name) {
     $info = Get-DockerContainerInfo -DockerExe $DockerExe -Name $Name
     return [bool]($info -and $info.State -and $info.State.Running)
@@ -1932,6 +2089,9 @@ try {
             $null = Invoke-NativeQuiet -FilePath $dockerExe -Arguments @("rm", "-f", $voiceContainer)
         }
         Write-Host "Starting pi-web-voice container for sandbox '$Sandbox' on $uiUrl (Ctrl+C or close window to stop)..."
+        $componentsJson = Get-HostComponentsJson -DockerExe $dockerExe -SbxExe $sbxExe -SandboxName $Sandbox -KitRef $kitRef
+        $componentsEnvFile = Join-Path $runDir "components.env"
+        [System.IO.File]::WriteAllText($componentsEnvFile, "PI_WEB_VOICE_COMPONENTS_JSON=$componentsJson`n", [System.Text.UTF8Encoding]::new($false))
         $voiceRunArgs = @(
             "run", "-d", "--rm",
             "--cap-drop=ALL",
@@ -1939,6 +2099,7 @@ try {
             "--name", $voiceContainer,
             "--network", $voiceNet,
             "--add-host=host.docker.internal:host-gateway",
+            "--env-file", $componentsEnvFile,
             "-p", "127.0.0.1:${UiPort}:7860",
             "-v", "${voiceVolume}:/data",
             $VoiceImage,
