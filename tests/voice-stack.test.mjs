@@ -268,9 +268,16 @@ test("a non-tinyasr STT model switches to the faster-whisper image", (t) => {
   assert.equal(result.stdout, "ghcr.io/zubtsov/local-speech-server:whisper-cuda");
 });
 
-test("runs the amd64-only images under emulation when asked", (t) => {
+test("passes --platform when VOICE_PLATFORM is explicitly set", (t) => {
   const { speech, gateway } = startedContainers(workspace(t, { VOICE_PLATFORM: "linux/amd64" })("start_voice_stack"));
 
   assert.ok(speech.args.includes("--platform=linux/amd64"));
   assert.ok(gateway.args.includes("--platform=linux/amd64"));
+});
+
+test("omits --platform by default so Docker uses the native multi-arch image", (t) => {
+  const { speech, gateway } = startedContainers(workspace(t, { VOICE_PLATFORM: undefined })("start_voice_stack"));
+
+  assert.equal(speech.args.some((a) => a.startsWith("--platform=")), false);
+  assert.equal(gateway.args.some((a) => a.startsWith("--platform=")), false);
 });

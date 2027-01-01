@@ -19,14 +19,16 @@
 : "${TTS_ENGINE:=piper}"
 : "${NO_GPU:=0}"
 
-# The voice images are linux/amd64 only; other hosts (Apple Silicon) run them
-# under emulation. amd64 hosts pass no flag, exactly like run.ps1.
-if [ -z "${VOICE_PLATFORM+x}" ]; then
+# Both :latest voice images are multi-arch (linux/amd64 and linux/arm64), so
+# Docker pulls the native image by default. Only :whisper-cuda is linux/amd64.
+: "${VOICE_PLATFORM:=}"
+
+is_amd64_host() {
   case "$(uname -m)" in
-    x86_64 | amd64) VOICE_PLATFORM="" ;;
-    *) VOICE_PLATFORM="linux/amd64" ;;
+    x86_64 | amd64) return 0 ;;
+    *) return 1 ;;
   esac
-fi
+}
 
 # Container-name component of a sandbox name (run.ps1 lowercases and replaces
 # every character outside [a-z0-9_.-] with "-").
@@ -111,8 +113,11 @@ speech_image_for_stt_model() {
 }
 
 ensure_speech_container() { # container image
-  local name="$1" image="$2" wants_gpu=0 use_gpu=0 started=0 platform_flag=""
-  if [ -n "$VOICE_PLATFORM" ]; then platform_flag="--platform=$VOICE_PLATFORM"; fi
+  local name="$1" image="$2" wants_gpu=0 use_gpu=0 started=0 platform="$VOICE_PLATFORM" platform_flag=""
+  if [ -z "$platform" ] && [[ "$image" == *whisper-cuda* ]] && ! is_amd64_host; then
+    platform="linux/amd64"
+  fi
+  if [ -n "$platform" ]; then platform_flag="--platform=$platform"; fi
   if docker_container_running "$name" &&
     [ "$(docker_container_host_port "$name" 7900/tcp)" = "$SPEECH_PORT" ] &&
     http_up "http://127.0.0.1:$SPEECH_PORT/healthz"; then

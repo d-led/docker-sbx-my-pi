@@ -3,7 +3,7 @@
  * In-sandbox stdio MCP wrapper for official chrome-devtools-mcp -> host vanilla Chrome CDP.
  *
  * Runs inside the Docker Sandbox (Node 24+, zero external dependencies) so the
- * Windows host needs ONLY vanilla Chrome running with --remote-debugging-port
+ * host (Windows, macOS, or Linux) needs ONLY vanilla Chrome running with --remote-debugging-port
  * and --user-data-dir (no Python, uv, or Node.js on the host for browsing).
  *
  * Responsibilities:
