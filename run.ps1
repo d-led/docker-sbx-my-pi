@@ -8,7 +8,7 @@
 #   irm https://raw.githubusercontent.com/zubtsov/docker-sbx-my-pi/main/run.ps1 | iex
 #
 param(
-    [string]$Sandbox = "my-pi",
+    [string]$Sandbox = "",
     [string]$Workspace = "",
     [int]$UiPort = 7860,
     [int]$SpeechPort = 7900,
@@ -33,6 +33,38 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+
+function ConvertTo-SandboxName([string]$WorkspacePath) {
+    if (-not $WorkspacePath) { return "my-pi" }
+    $trimmed = $WorkspacePath.TrimEnd('\', '/')
+    if (-not $trimmed -or $trimmed -match '^[A-Za-z]:$') { return "my-pi" }
+    $leaf = [System.IO.Path]::GetFileName($trimmed)
+    if (-not $leaf) { return "my-pi" }
+    # Match sbx --name rules: 2-63 ASCII letters/digits/hyphens/periods, each dot-part starts/ends with alnum.
+    $parts = @(
+        ($leaf.ToLowerInvariant() -split '\.+') |
+            ForEach-Object { ($_ -replace '[^a-z0-9]+', '-').Trim([char[]]@('-')) } |
+            Where-Object { $_ }
+    )
+    $name = ($parts -join '.')
+    if ($name.Length -gt 63) {
+        $name = $name.Substring(0, 63).TrimEnd([char[]]@('.', '-'))
+    }
+    if (-not $name) { return "my-pi" }
+    $reserved = @("default", "con", "prn", "aux", "nul") + @(1..9 | ForEach-Object { "com$_"; "lpt$_" })
+    if ($name.Length -lt 2 -or $reserved -contains $name -or ($parts.Count -gt 0 -and $reserved -contains $parts[0])) {
+        $name = "my-pi-$name"
+        if ($name.Length -gt 63) {
+            $name = $name.Substring(0, 63).TrimEnd([char[]]@('.', '-'))
+        }
+    }
+    return $name
+}
+
+$targetWs = if ($Workspace) { (Resolve-Path $Workspace).Path } else { (Get-Location).Path }
+if ([string]::IsNullOrWhiteSpace($Sandbox)) {
+    $Sandbox = ConvertTo-SandboxName -WorkspacePath $targetWs
+}
 
 if ($Sandbox -notmatch '^[A-Za-z0-9][A-Za-z0-9_.-]*$') {
     throw "Invalid -Sandbox name '$Sandbox'. Use alphanumeric characters, '.', '_' or '-' starting with an alphanumeric character."
@@ -1523,8 +1555,10 @@ if ($resolvedProvider -and $resolvedProviderHost -and -not $resolvedApiKeyEnv) {
 
 # Create sandbox from ghcr.io/zubtsov/my-pi:latest if not present.
 $kitRef = "ghcr.io/zubtsov/my-pi:latest"
-$targetWs = if ($Workspace) { (Resolve-Path $Workspace).Path } else { (Get-Location).Path }
 $sandboxEntry = Get-SandboxEntry -Name $Sandbox
+if ($sandboxEntry -and $sandboxEntry.name) {
+    $Sandbox = [string]$sandboxEntry.name
+}
 if ($Recreate -and $sandboxEntry) {
     Write-Host "Stopping and removing existing sandbox '$Sandbox' for a fresh image (-Recreate)..."
     & sbx rm --force $Sandbox | Out-Null
@@ -1556,6 +1590,8 @@ if (-not $sandboxEntry) {
     $mountedWs = [string]$sandboxEntry.workspaces[0]
     if (-not [string]::Equals($mountedWs.TrimEnd('\', '/'), $targetWs.TrimEnd('\', '/'), [System.StringComparison]::OrdinalIgnoreCase)) {
         Write-Host "Note: existing sandbox '$Sandbox' is mounted to '$mountedWs' (not '$targetWs')."
+    } else {
+        Write-Host "Attaching to existing sandbox '$Sandbox' ($targetWs)."
     }
 }
 
