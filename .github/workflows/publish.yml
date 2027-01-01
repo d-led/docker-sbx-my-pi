@@ -49,7 +49,7 @@ jobs:
         run: node --test tests/*.test.mjs
 
       - name: Check host shell scripts syntax
-        run: bash -n scripts/common.sh scripts/launch-locally.sh scripts/build-image.sh
+        run: bash -n scripts/common.sh scripts/voice-stack.sh scripts/launch-locally.sh scripts/build-image.sh
 
   # Best practice split: pull_request runs `validate` only (lints/tests, read-only token).
   # Publishing requires a push to main (or a manual dispatch from main) — never a PR build,
