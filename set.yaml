@@ -41,13 +41,12 @@ capabilities:
     description: Single source of truth for Pi user-level sandbox guidance (replaces Docker Sandbox's sbx:guidance in ~/.pi/agent/AGENTS.md).
     config:
       content: |
-        <!-- my-pi:guidance start -->
-        ## Sandbox Environment
         - Runtime: host-mounted workspace, passwordless `sudo` (`apt`), and `/etc/sandbox-persistent.sh` for persistent env exports (exports only).
         - Auth & network: HTTPS Git/GitHub and LLM API auth are proxy-injected (ignore `gh auth status`). Outbound HTTP 403s may be the sandbox proxy: read the response body and give the user the required host `sbx policy` command for `${SANDBOX_NAME}`.
         - Expose services: bind `0.0.0.0` and ask the user to run `sbx port publish ${SANDBOX_NAME} <port>:<port>`.
-        - Web browsing: use `host-browser` MCP (visible host Chrome); never launch an in-sandbox browser. On CAPTCHA/bot checks, never click them: keep the tab open, ask the user to verify, and continue other work in new tabs. Dismiss cookie banners (prefer Reject; Accept only as fallback).
-        <!-- my-pi:guidance end -->
+        - Use host-browser MCP with visible host Chrome only; never launch an in-sandbox browser.
+        - Cookies: Immediately upon opening any website, dismiss its cookie banner. Prefer Reject; use Accept only if Reject is unavailable.
+        - CAPTCHA / bot checks: If any CAPTCHA, bot check, or human-verification challenge appears in any tab, immediately STOP ALL browser activity across ALL tabs. Do not interact with, bypass, or dismiss the challenge. Keep the affected tab open and ask the user to complete verification. Resume only after explicit user confirmation. Never continue browsing in other tabs while waiting.
 
   - type: com.docker.sandbox/lifecycle@1
     description: Install host-browser-cdp-mcp.mjs and register stdio host-browser MCP server in Pi's ~/.pi/agent/mcp.json on sandbox creation.
