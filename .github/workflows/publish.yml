@@ -75,9 +75,12 @@ jobs:
           node --check pi-extensions/sandbox-prompt.js
           deno lint
 
+  # Best practice split: pull_request runs `validate` only (lints/tests, read-only token).
+  # Publishing requires a push to main (or a manual dispatch from main) — never a PR build,
+  # including fork PRs where the token is read-only anyway.
   publish:
     needs: validate
-    if: github.ref == 'refs/heads/main'
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: read
