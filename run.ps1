@@ -27,6 +27,7 @@ param(
     [string]$ApiKeyEnv = "",
     [string]$MetaApiKeyEnv = "",
     [string]$ProviderHost = "",
+    [switch]$Recreate,
     [switch]$NoGpu,
     [switch]$NoOpen
 )
@@ -1471,6 +1472,12 @@ if ($resolvedProvider -and $resolvedProviderHost -and -not $resolvedApiKeyEnv) {
 $kitRef = "ghcr.io/zubtsov/my-pi:latest"
 $targetWs = if ($Workspace) { (Resolve-Path $Workspace).Path } else { (Get-Location).Path }
 $sandboxEntry = Get-SandboxEntry -Name $Sandbox
+if ($Recreate -and $sandboxEntry) {
+    Write-Host "Stopping and removing existing sandbox '$Sandbox' for a fresh image (-Recreate)..."
+    & sbx rm --force $Sandbox | Out-Null
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    $sandboxEntry = $null
+}
 if (-not $sandboxEntry) {
     Write-Host "Creating sandbox '$Sandbox' from $kitRef ($targetWs)..."
     $createArgs = @("create", "--no-progress")

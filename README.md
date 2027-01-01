@@ -211,7 +211,7 @@ scripts/launch-locally.sh --recreate
 RECREATE=1 scripts/launch-locally.sh
 ```
 
-`--recreate` stops and removes the existing sandbox (`sbx rm --force`), then `sbx create` pulls the current image and recreates it. Manual equivalents: `sbx stop my-pi` (stop only), `sbx rm --force my-pi` (remove), then rerun the launcher. Remove deletes sandbox-local `~/.pi` state; host workspace files are untouched.
+`--recreate` stops and removes the existing sandbox (`sbx rm --force`), then `sbx create` pulls the current image and recreates it. Manual equivalents: `sbx stop my-pi` (stop only), `sbx rm --force my-pi` (remove), then rerun the launcher. Remove deletes sandbox-local `~/.pi` state; host workspace files are untouched. On Windows, pass `-Recreate` to `run.ps1` for the same behavior.
 
 Everything is defaulted and overridable via environment variables:
 
@@ -253,7 +253,7 @@ Run the full public MIT stack (`ghcr.io/zubtsov/my-pi:latest` + vanilla host Chr
 irm https://raw.githubusercontent.com/zubtsov/docker-sbx-my-pi/main/run.ps1 | iex
 ```
 
-Voice models are not baked into the container images — they download lazily on first run into persistent Docker volumes (`my-pi-speech-data` and `my-pi-voice-data`). Defaults are `tinyasr` for STT, English (`en`) for recognition and spoken replies, and `en_GB-jarvis-high` as the default English Piper voice. Pass `-NoGpu` to force CPU mode. Pressing `Ctrl+C` or closing the PowerShell window automatically stops all voice containers, stops the sandbox (`sbx stop`), unpublishes its `pi-web` port mappings, and closes the profile's Chrome window via a detached cleanup watchdog. If any container, sandbox `pi-web`, or host Chrome window was left hanging from an earlier run, the next launch automatically attaches to it cleanly. Sandbox, Docker volumes, and Chrome profile state (`<workspace>\.host-browser`) are preserved and restart automatically on the next launch.
+Voice models are not baked into the container images — they download lazily on first run into persistent Docker volumes (`my-pi-speech-data` and `my-pi-voice-data`). Defaults are `tinyasr` for STT, English (`en`) for recognition and spoken replies, and `en_GB-jarvis-high` as the default English Piper voice. Pass `-NoGpu` to force CPU mode. Pass `-Recreate` to stop and remove the existing sandbox and recreate it from the latest published image. Pressing `Ctrl+C` or closing the PowerShell window automatically stops all voice containers, stops the sandbox (`sbx stop`), unpublishes its `pi-web` port mappings, and closes the profile's Chrome window via a detached cleanup watchdog. If any container, sandbox `pi-web`, or host Chrome window was left hanging from an earlier run, the next launch automatically attaches to it cleanly. Sandbox, Docker volumes, and Chrome profile state (`<workspace>\.host-browser`) are preserved and restart automatically on the next launch.
 
 ### Restarting host Chrome if you accidentally close it
 
