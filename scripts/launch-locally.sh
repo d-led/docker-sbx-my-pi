@@ -408,17 +408,21 @@ extract_set_yaml_guidance() {
 }
 
 sync_sandbox_prompt() {
-  local system_md="" guidance="" payload node_body synced
+  local system_md="" guidance="" ext_b64="" payload node_body synced
   system_md="$(extract_set_yaml_heredoc SYSTEM_MD_EOF 2>/dev/null || true)"
   guidance="$(extract_set_yaml_guidance 2>/dev/null || true)"
   if [ -z "$system_md" ] && [ -z "$guidance" ]; then
     warn "Could not find Pi prompt templates in $REPO_ROOT/set.yaml; skipping prompt sync"
     return
   fi
-  payload="$(printf '{"systemMd":"%s","guidance":"%s","sandbox":"%s"}' \
+  if [ -f "$REPO_ROOT/pi-extensions/sandbox-prompt.js" ]; then
+    ext_b64="$(base64 < "$REPO_ROOT/pi-extensions/sandbox-prompt.js" | tr -d '\r\n')"
+  fi
+  payload="$(printf '{"systemMd":"%s","guidance":"%s","sandbox":"%s","sandboxPromptExt":"%s"}' \
     "$(printf '%s' "$system_md" | base64 | tr -d '\r\n')" \
     "$(printf '%s' "$guidance" | base64 | tr -d '\r\n')" \
-    "$(printf '%s' "$SANDBOX" | base64 | tr -d '\r\n')")"
+    "$(printf '%s' "$SANDBOX" | base64 | tr -d '\r\n')" \
+    "$ext_b64")"
   node_body="$(cat <<'NODE'
 import fs from "node:fs";
 import os from "node:os";
@@ -429,6 +433,7 @@ const decodeText = (value) => Buffer.from(String(value || ""), "base64").toStrin
 const systemMd = decodeText(cfg.systemMd).trim();
 const guidance = decodeText(cfg.guidance).trim();
 const sandboxName = decodeText(cfg.sandbox).trim() || "my-pi";
+const sandboxPromptExt = decodeText(cfg.sandboxPromptExt).replace(/\r\n/g, "\n");
 const agentDir = path.join(os.homedir(), ".pi", "agent");
 fs.mkdirSync(agentDir, { recursive: true });
 const changes = [];
@@ -444,7 +449,18 @@ if (systemMd) {
   }
 }
 
-const extPath = path.join(agentDir, "extensions", "sandbox-prompt.js");
+const extDir = path.join(agentDir, "extensions");
+const extPath = path.join(extDir, "sandbox-prompt.js");
+if (sandboxPromptExt) {
+  let curExt = null;
+  try { curExt = fs.readFileSync(extPath, "utf8"); } catch {}
+  if (curExt !== sandboxPromptExt) {
+    fs.mkdirSync(extDir, { recursive: true });
+    fs.writeFileSync(extPath, sandboxPromptExt, "utf8");
+    changes.push("extensions/sandbox-prompt.js");
+  }
+}
+
 if (guidance && fs.existsSync(extPath)) {
   const { syncAgentsFile } = await import(pathToFileURL(extPath).href);
   if (syncAgentsFile({
