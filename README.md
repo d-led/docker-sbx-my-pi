@@ -213,6 +213,12 @@ RECREATE=1 scripts/launch-locally.sh
 
 `--recreate` stops and removes the existing sandbox (`sbx rm --force`), then `sbx create` pulls the current image and recreates it. Manual equivalents: `sbx stop my-pi` (stop only), `sbx rm --force my-pi` (remove), then rerun the launcher. Remove deletes sandbox-local `~/.pi` state; host workspace files are untouched. On Windows, pass `-Recreate` to `run.ps1` for the same behavior.
 
+Pass `--build` to build and use the local repository kit (`set.yaml`) instead of the published `KIT` image:
+
+```bash
+scripts/launch-locally.sh --build --recreate
+```
+
 Everything is defaulted and overridable via environment variables:
 
 | Variable | Default | Purpose |
@@ -220,6 +226,7 @@ Everything is defaulted and overridable via environment variables:
 | `WORKSPACE` | `$PWD` | Project directory mounted into the sandbox |
 | `SANDBOX` | `my-pi` | Sandbox name |
 | `KIT` | `ghcr.io/zubtsov/my-pi:latest` | Kit image reference (or local kit directory, e.g. `./`) |
+| `BUILD` | `0` | `1` (or `--build`) builds and uses the local repository kit instead of `KIT` |
 | `RECREATE` | `0` | `1` (or `--recreate`) stops/removes the sandbox first, then recreates it from the current image |
 | `BROWSER_PORT` | `9222` | Host Chrome CDP port |
 | `BROWSER_PROFILE` | `$WORKSPACE/.host-browser` | Chrome profile directory |
