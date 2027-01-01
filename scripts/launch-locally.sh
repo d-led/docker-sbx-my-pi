@@ -38,6 +38,9 @@ WORKSPACE="$(cd "$WORKSPACE" && pwd)"
 
 SANDBOX="${SANDBOX:-my-pi}"
 KIT="${KIT:-ghcr.io/zubtsov/my-pi:latest}"
+if [ -d "$KIT" ]; then
+  KIT="$(cd "$KIT" && pwd)"
+fi
 KIT_ALLOWED_SOURCES="${KIT_ALLOWED_SOURCES:-[\"docker.io/\",\"dhi.io/\",\"ghcr.io/zubtsov/\"]}"
 RECREATE="${RECREATE:-0}"
 if [ "${1:-}" = "--recreate" ]; then

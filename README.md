@@ -219,7 +219,7 @@ Everything is defaulted and overridable via environment variables:
 |---|---|---|
 | `WORKSPACE` | `$PWD` | Project directory mounted into the sandbox |
 | `SANDBOX` | `my-pi` | Sandbox name |
-| `KIT` | `ghcr.io/zubtsov/my-pi:latest` | Kit image reference |
+| `KIT` | `ghcr.io/zubtsov/my-pi:latest` | Kit image reference (or local kit directory, e.g. `./`) |
 | `RECREATE` | `0` | `1` (or `--recreate`) stops/removes the sandbox first, then recreates it from the current image |
 | `BROWSER_PORT` | `9222` | Host Chrome CDP port |
 | `BROWSER_PROFILE` | `$WORKSPACE/.host-browser` | Chrome profile directory |
