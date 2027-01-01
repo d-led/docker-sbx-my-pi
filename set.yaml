@@ -111,6 +111,7 @@ capabilities:
 
               export function isAllowedCdpHttpPath(rawPath) {
                 if (typeof rawPath !== "string" || !rawPath.startsWith("/")) return false;
+                // deno-lint-ignore no-control-regex -- rejecting control chars in a path is the point
                 if (/[\r\n\x00-\x1f\x7f\s]/.test(rawPath)) return false;
                 const pathname = rawPath.split("?", 1)[0];
                 return pathname === "/json" || pathname.startsWith("/json/");
@@ -118,6 +119,7 @@ capabilities:
 
               export function isAllowedCdpWsPath(rawPath) {
                 if (typeof rawPath !== "string" || !rawPath.startsWith("/")) return false;
+                // deno-lint-ignore no-control-regex -- rejecting control chars in a path is the point
                 if (/[\r\n\x00-\x1f\x7f\s]/.test(rawPath)) return false;
                 const pathname = rawPath.split("?", 1)[0];
                 return pathname.startsWith("/devtools/");
@@ -125,6 +127,7 @@ capabilities:
 
               function sanitizeHeaderValue(val) {
                 const s = Array.isArray(val) ? val.join(", ") : String(val);
+                // deno-lint-ignore no-control-regex -- rejecting control chars in a header is the point
                 if (/[\r\n\x00]/.test(s)) return null;
                 return s;
               }
@@ -187,7 +190,7 @@ capabilities:
                     if ((u.protocol === "http:" || u.protocol === "https:") && u.hostname) {
                       return u.origin.toLowerCase();
                     }
-                  } catch {}
+                  } catch { /* best effort */ }
                 }
                 return pageId != null ? `page:${pageId}` : null;
               }
@@ -243,7 +246,7 @@ capabilities:
                   const finish = (reason) => {
                     if (settled) return;
                     settled = true;
-                    try { if (obs) obs.disconnect(); } catch {}
+                    try { if (obs) obs.disconnect(); } catch { /* best effort */ }
                     if (pollTimer) clearInterval(pollTimer);
                     if (hardTimer) clearTimeout(hardTimer);
                     resolve({ reason, waitedMs: Date.now() - start });
@@ -261,8 +264,8 @@ capabilities:
                       });
                       obs.observe(document.documentElement, { childList: true, characterData: true, subtree: true });
                     }
-                  } catch {}
-                  try { window.addEventListener("load", bump, { once: true }); } catch {}
+                  } catch { /* best effort */ }
+                  try { window.addEventListener("load", bump, { once: true }); } catch { /* best effort */ }
                   hardTimer = setTimeout(() => finish("timeout"), maxWaitMs);
                   pollTimer = setInterval(() => {
                     const now = Date.now();
@@ -748,7 +751,7 @@ capabilities:
                         return;
                       }
                     }
-                  } catch {}
+                  } catch { /* best effort */ }
                   process.stdout.write(line + "\n");
                 });
 
@@ -803,10 +806,10 @@ capabilities:
                   internalCalls.clear();
                   try {
                     child.kill();
-                  } catch {}
+                  } catch { /* best effort */ }
                   try {
                     shimServer.close();
-                  } catch {}
+                  } catch { /* best effort */ }
                   process.exit(code);
                 };
 
@@ -948,7 +951,7 @@ capabilities:
                 fs.mkdirSync(dirPath, { recursive: true, mode: 0o700 });
                 try {
                   fs.chmodSync(dirPath, 0o700);
-                } catch {}
+                } catch { /* best effort */ }
               }
 
               export function stagePdfBuffer(cwd, relPath, buf, stageRoot = getPdfStageRoot()) {
@@ -986,7 +989,7 @@ capabilities:
                 } catch (err) {
                   try {
                     fs.unlinkSync(tmpPath);
-                  } catch {}
+                  } catch { /* best effort */ }
                   throw err;
                 }
                 return targetPath;
@@ -1013,7 +1016,7 @@ capabilities:
                             return { absPath: realCandidate, stat };
                           }
                         }
-                      } catch {}
+                      } catch { /* best effort */ }
                     }
                   }
                   const parent = path.dirname(dir);
@@ -1334,7 +1337,7 @@ capabilities:
                 let checkData = {};
                 try {
                   checkData = JSON.parse(checkRes.body.toString("utf8"));
-                } catch {}
+                } catch { /* best effort */ }
                 const cwdConflicts = new Set(Array.isArray(checkData.conflicts) ? checkData.conflicts : []);
 
                 const uploaded = [];
@@ -1385,13 +1388,13 @@ capabilities:
                     if (Array.isArray(otherData.uploaded)) uploaded.push(...otherData.uploaded);
                     if (Array.isArray(otherData.skipped)) skipped.push(...otherData.skipped);
                     if (Array.isArray(otherData.errors)) errors.push(...otherData.errors);
-                  } catch {}
+                  } catch { /* best effort */ }
                 }
 
                 sendJson(res, errors.length > 0 ? 207 : 200, { uploaded, skipped, errors });
               }
 
-              async function handlePdfReadFallback(req, res, parsedUrl, reqType, upstreamHost, upstreamPort, stageRoot) {
+              function handlePdfReadFallback(req, res, parsedUrl, reqType, upstreamHost, upstreamPort, stageRoot) {
                 const virtualAbsPath = decodeApiFilesPath(parsedUrl.pathname);
                 if (!virtualAbsPath || !isPdfPath(virtualAbsPath)) {
                   forwardStreamingHttp(req, res, upstreamHost, upstreamPort);
@@ -1475,13 +1478,7 @@ capabilities:
                     (reqType === "read" || reqType === "download" || reqType === "meta") &&
                     isPdfPath(decodeApiFilesPath(pathname) || "")
                   ) {
-                    handlePdfReadFallback(req, res, parsedUrl, reqType, upstreamHost, upstreamPort, stageRoot).catch((err) => {
-                      if (!res.headersSent) {
-                        sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
-                      } else {
-                        res.destroy();
-                      }
-                    });
+                    handlePdfReadFallback(req, res, parsedUrl, reqType, upstreamHost, upstreamPort, stageRoot);
                     return;
                   }
 
@@ -1527,7 +1524,7 @@ capabilities:
               function writePidRecord(port, record) {
                 try {
                   fs.writeFileSync(getPidFilePath(port), JSON.stringify(record) + "\n", { mode: 0o600 });
-                } catch {}
+                } catch { /* best effort */ }
               }
 
               function removePidRecord(port, expectedPid) {
@@ -1536,7 +1533,7 @@ capabilities:
                   if (!cur || !expectedPid || cur.pid === expectedPid) {
                     fs.unlinkSync(getPidFilePath(port));
                   }
-                } catch {}
+                } catch { /* best effort */ }
               }
 
               function isPidAlive(pid) {
@@ -1567,7 +1564,7 @@ capabilities:
                 }
                 try {
                   process.kill(pid, "SIGKILL");
-                } catch {}
+                } catch { /* best effort */ }
               }
 
               function findFreeLoopbackPort() {
@@ -1627,7 +1624,7 @@ capabilities:
                   try {
                     fs.accessSync(c, fs.constants.X_OK);
                     return c;
-                  } catch {}
+                  } catch { /* best effort */ }
                 }
                 return "pi-web";
               }
@@ -1730,14 +1727,14 @@ capabilities:
                   try {
                     proxyServer?.close();
                     proxyServer?.closeAllConnections?.();
-                  } catch {}
+                  } catch { /* best effort */ }
                   try {
                     if (child.exitCode === null) child.kill("SIGTERM");
-                  } catch {}
+                  } catch { /* best effort */ }
                   setTimeout(() => {
                     try {
                       if (child.exitCode === null) child.kill("SIGKILL");
-                    } catch {}
+                    } catch { /* best effort */ }
                     process.exit(code);
                   }, 1500).unref();
                 };
@@ -2320,7 +2317,7 @@ capabilities:
                   allowed.add(staged);
                   try {
                     allowed.add(fs.realpathSync(staged));
-                  } catch {}
+                  } catch { /* best effort */ }
                 }
                 return allowed.size > 0 ? allowed : null;
               }
@@ -2378,7 +2375,7 @@ capabilities:
                 };
               }
 
-              function hasPdfBlock(items, api, pdf) {
+              function hasPdfBlock(items, _api, pdf) {
                 if (!Array.isArray(items)) return false;
                 return items.some((b) => {
                   if (!b || typeof b !== "object") return false;

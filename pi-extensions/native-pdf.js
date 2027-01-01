@@ -271,7 +271,7 @@ function resolveReadPdfPaths(rawArgs, cwd) {
     allowed.add(staged);
     try {
       allowed.add(fs.realpathSync(staged));
-    } catch {}
+    } catch { /* best effort */ }
   }
   return allowed.size > 0 ? allowed : null;
 }
@@ -329,7 +329,7 @@ function createAttachmentBudget() {
   };
 }
 
-function hasPdfBlock(items, api, pdf) {
+function hasPdfBlock(items, _api, pdf) {
   if (!Array.isArray(items)) return false;
   return items.some((b) => {
     if (!b || typeof b !== "object") return false;

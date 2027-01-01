@@ -112,7 +112,7 @@ function ensureSecureDir(dirPath) {
   fs.mkdirSync(dirPath, { recursive: true, mode: 0o700 });
   try {
     fs.chmodSync(dirPath, 0o700);
-  } catch {}
+  } catch { /* best effort */ }
 }
 
 export function stagePdfBuffer(cwd, relPath, buf, stageRoot = getPdfStageRoot()) {
@@ -150,7 +150,7 @@ export function stagePdfBuffer(cwd, relPath, buf, stageRoot = getPdfStageRoot())
   } catch (err) {
     try {
       fs.unlinkSync(tmpPath);
-    } catch {}
+    } catch { /* best effort */ }
     throw err;
   }
   return targetPath;
@@ -177,7 +177,7 @@ export function findStagedPdfForVirtualPath(virtualAbsPath, stageRoot = getPdfSt
               return { absPath: realCandidate, stat };
             }
           }
-        } catch {}
+        } catch { /* best effort */ }
       }
     }
     const parent = path.dirname(dir);
@@ -498,7 +498,7 @@ async function handlePdfUploadInterception(req, res, parsedUrl, upstreamHost, up
   let checkData = {};
   try {
     checkData = JSON.parse(checkRes.body.toString("utf8"));
-  } catch {}
+  } catch { /* best effort */ }
   const cwdConflicts = new Set(Array.isArray(checkData.conflicts) ? checkData.conflicts : []);
 
   const uploaded = [];
@@ -549,13 +549,13 @@ async function handlePdfUploadInterception(req, res, parsedUrl, upstreamHost, up
       if (Array.isArray(otherData.uploaded)) uploaded.push(...otherData.uploaded);
       if (Array.isArray(otherData.skipped)) skipped.push(...otherData.skipped);
       if (Array.isArray(otherData.errors)) errors.push(...otherData.errors);
-    } catch {}
+    } catch { /* best effort */ }
   }
 
   sendJson(res, errors.length > 0 ? 207 : 200, { uploaded, skipped, errors });
 }
 
-async function handlePdfReadFallback(req, res, parsedUrl, reqType, upstreamHost, upstreamPort, stageRoot) {
+function handlePdfReadFallback(req, res, parsedUrl, reqType, upstreamHost, upstreamPort, stageRoot) {
   const virtualAbsPath = decodeApiFilesPath(parsedUrl.pathname);
   if (!virtualAbsPath || !isPdfPath(virtualAbsPath)) {
     forwardStreamingHttp(req, res, upstreamHost, upstreamPort);
@@ -639,13 +639,7 @@ export function createPdfProxyServer({
       (reqType === "read" || reqType === "download" || reqType === "meta") &&
       isPdfPath(decodeApiFilesPath(pathname) || "")
     ) {
-      handlePdfReadFallback(req, res, parsedUrl, reqType, upstreamHost, upstreamPort, stageRoot).catch((err) => {
-        if (!res.headersSent) {
-          sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
-        } else {
-          res.destroy();
-        }
-      });
+      handlePdfReadFallback(req, res, parsedUrl, reqType, upstreamHost, upstreamPort, stageRoot);
       return;
     }
 
@@ -691,7 +685,7 @@ function readPidRecord(port) {
 function writePidRecord(port, record) {
   try {
     fs.writeFileSync(getPidFilePath(port), JSON.stringify(record) + "\n", { mode: 0o600 });
-  } catch {}
+  } catch { /* best effort */ }
 }
 
 function removePidRecord(port, expectedPid) {
@@ -700,7 +694,7 @@ function removePidRecord(port, expectedPid) {
     if (!cur || !expectedPid || cur.pid === expectedPid) {
       fs.unlinkSync(getPidFilePath(port));
     }
-  } catch {}
+  } catch { /* best effort */ }
 }
 
 function isPidAlive(pid) {
@@ -731,7 +725,7 @@ async function stopPid(pid, timeoutMs = 4000) {
   }
   try {
     process.kill(pid, "SIGKILL");
-  } catch {}
+  } catch { /* best effort */ }
 }
 
 function findFreeLoopbackPort() {
@@ -791,7 +785,7 @@ export function resolvePiWebBin(explicitBin) {
     try {
       fs.accessSync(c, fs.constants.X_OK);
       return c;
-    } catch {}
+    } catch { /* best effort */ }
   }
   return "pi-web";
 }
@@ -894,14 +888,14 @@ async function main() {
     try {
       proxyServer?.close();
       proxyServer?.closeAllConnections?.();
-    } catch {}
+    } catch { /* best effort */ }
     try {
       if (child.exitCode === null) child.kill("SIGTERM");
-    } catch {}
+    } catch { /* best effort */ }
     setTimeout(() => {
       try {
         if (child.exitCode === null) child.kill("SIGKILL");
-      } catch {}
+      } catch { /* best effort */ }
       process.exit(code);
     }, 1500).unref();
   };
