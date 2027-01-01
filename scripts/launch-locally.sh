@@ -24,8 +24,18 @@
 #   POLICY_ALLOW      Extra hosts to allow (space-sep) (default: $MODEL_PROVIDER_HOST)
 #   PI_WEB            1 = start and publish Pi Web     (default: 1)
 #   PI_WEB_PORT       Pi Web port inside the sandbox   (default: 30141)
-#   UI_PORT           Host port for Pi Web             (default: $PI_WEB_PORT)
 #   PI_WEB_LOG        Host log file for Pi Web         (default: $TMPDIR/my-pi-piweb-$SANDBOX.log)
+#   VOICE             1 = run the Voice gateway stack   (default: 1, as run.ps1 does)
+#   UI_PORT           Host port for the Voice gateway  (default: 7860)
+#   SPEECH_PORT       Host port for local-speech-server (default: 7900)
+#   STT_MODEL         Speech-to-text model             (default: tinyasr)
+#   TTS_ENGINE        Text-to-speech engine            (default: piper)
+#   SPEECH_IMAGE      local-speech-server image        (default: ghcr.io/zubtsov/local-speech-server:latest)
+#   VOICE_IMAGE       pi-web-voice gateway image       (default: ghcr.io/zubtsov/pi-web-voice:latest)
+#   SPEECH_VOLUME     Speech model volume              (default: my-pi-speech-data)
+#   VOICE_VOLUME      Gateway state volume             (default: my-pi-voice-data)
+#   NO_GPU            1 = run local-speech-server on CPU even on a GPU host (default: 0)
+#   VOICE_PLATFORM    Docker --platform for the voice containers (default: linux/amd64 on non-amd64 hosts)
 #   OPEN_UI           1 = open Pi Web in a browser     (default: 1)
 #   ATTACH            1 = attach to Pi TUI when done   (default: 0)
 set -euo pipefail
@@ -34,6 +44,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 # shellcheck source=common.sh disable=SC1091
 . "$SCRIPT_DIR/common.sh"
+# shellcheck source=voice-stack.sh disable=SC1091
+. "$SCRIPT_DIR/voice-stack.sh"
+
 
 WORKSPACE="${WORKSPACE:-$PWD}"
 [ -d "$WORKSPACE" ] || die "workspace not found: $WORKSPACE"
@@ -153,9 +166,11 @@ POLICY_ALLOW="${POLICY_ALLOW:-$MODEL_PROVIDER_HOST}"
 PI_WEB="${PI_WEB:-1}"
 PI_WEB_PDF_PROXY="${PI_WEB_PDF_PROXY:-1}"
 PI_WEB_PORT="${PI_WEB_PORT:-30141}"
-UI_PORT="${UI_PORT:-$PI_WEB_PORT}"
+VOICE="${VOICE:-1}"
+UI_PORT="${UI_PORT:-7860}"
 PI_WEB_LOG="${PI_WEB_LOG:-${TMPDIR:-/tmp}/my-pi-piweb-$SANDBOX.log}"
-PI_WEB_ALLOWED_HOSTS="${PI_WEB_ALLOWED_HOSTS:-127.0.0.1,localhost}"
+PI_WEB_ALLOWED_HOSTS="${PI_WEB_ALLOWED_HOSTS:-127.0.0.1,localhost,host.docker.internal}"
+PI_WEB_HOST_PORT=0
 OPEN_UI="${OPEN_UI:-1}"
 ATTACH="${ATTACH:-0}"
 
@@ -295,6 +310,58 @@ sandbox_running() {
   local info
   info="$(sbx inspect "$SANDBOX" 2>/dev/null || true)"
   [[ "$info" =~ State:[[:space:]]+running ]]
+}
+
+# Published port mappings as "host_ip:host_port->sandbox_port/protocol".
+sandbox_published_ports() {
+  sbx inspect --format json "$SANDBOX" 2>/dev/null |
+    grep -o '"[0-9.]*:[0-9][0-9]*->[0-9][0-9]*/tcp[46]*"' | tr -d '"' || true
+}
+
+# Host loopback port currently published for sandbox port $PI_WEB_PORT, if any.
+pi_web_published_host_port() {
+  local spec
+  while IFS= read -r spec; do
+    case "$spec" in
+      *"->${PI_WEB_PORT}/"*)
+        spec="${spec#*:}"
+        printf '%s' "${spec%%->*}"
+        return 0
+        ;;
+    esac
+  done <<< "$(sandbox_published_ports)"
+  return 0
+}
+
+unpublish_pi_web_ports() {
+  local spec
+  while IFS= read -r spec; do
+    case "$spec" in
+      *"->${PI_WEB_PORT}/"*)
+        log "Unpublishing stale port mapping $spec"
+        spec="${spec#*:}"
+        sbx port unpublish "$SANDBOX" "${spec%%->*}:${spec#*->}" >/dev/null 2>&1 || true
+        ;;
+    esac
+  done <<< "$(sandbox_published_ports)"
+}
+
+tcp_port_in_use() {
+  (exec 3<>"/dev/tcp/127.0.0.1/$1") >/dev/null 2>&1
+}
+
+# The first loopback port from $1 that nothing is listening on.
+find_free_loopback_port() {
+  local port="$1" tries=0
+  while [ "$tries" -lt 50 ]; do
+    if ! tcp_port_in_use "$port"; then
+      printf '%s' "$port"
+      return 0
+    fi
+    port=$((port + 1))
+    tries=$((tries + 1))
+  done
+  die "no free loopback port found in $1..$((port - 1))"
 }
 
 kit_declares_arg() {
@@ -556,8 +623,28 @@ console.log("configured");
 JS
 }
 
-pi_web_url() {
-  printf 'http://127.0.0.1:%s/?cwd=%s' "$UI_PORT" "$(urlencode "$WORKSPACE")"
+# The browser entry point: the Voice gateway when it runs, else the published pi-web.
+ui_url() {
+  local port="$UI_PORT"
+  if [ "$VOICE" = "0" ]; then
+    port="$PI_WEB_HOST_PORT"
+  fi
+  printf 'http://127.0.0.1:%s/?cwd=%s' "$port" "$(urlencode "$WORKSPACE")"
+}
+
+# The pi-web executable inside the sandbox, installing @agegr/pi-web on first
+# use (run.ps1 Resolve-SandboxPiWebBin).
+resolve_sandbox_pi_web_bin() {
+  local found
+  found="$(sbx exec --no-progress "$SANDBOX" bash -lc 'if command -v pi-web >/dev/null 2>&1; then command -v pi-web; elif [ -x "$HOME/.pi-web-voice-pi-web/node_modules/.bin/pi-web" ]; then echo "$HOME/.pi-web-voice-pi-web/node_modules/.bin/pi-web"; fi' 2>/dev/null | tr -d '\r' | grep . | head -1 || true)"
+  if [ -n "$found" ]; then
+    printf '%s' "$found"
+    return 0
+  fi
+  log "Installing @agegr/pi-web inside sandbox '$SANDBOX' (first run only)"
+  found="$(sbx exec --no-progress "$SANDBOX" bash -lc 'mkdir -p "$HOME/.pi-web-voice-pi-web" && npm install --no-audit --no-fund --prefix "$HOME/.pi-web-voice-pi-web" @agegr/pi-web >/dev/null && echo "$HOME/.pi-web-voice-pi-web/node_modules/.bin/pi-web"' 2>/dev/null | tr -d '\r' | grep -E '/pi-web$' | tail -1 || true)"
+  [ -n "$found" ] || die "Could not install @agegr/pi-web inside sandbox '$SANDBOX'"
+  printf '%s' "$found"
 }
 
 ensure_pi_web() {
@@ -565,28 +652,31 @@ ensure_pi_web() {
     log "Skipping Pi Web (PI_WEB=0)"
     return
   fi
-  local url="http://127.0.0.1:$UI_PORT/"
-  if http_up "$url"; then
-    if [ "$PI_WEB_PDF_PROXY" = "0" ] || pi_web_has_pdf_proxy "$url"; then
-      log "Pi Web already reachable at $url"
+  PI_WEB_HOST_PORT="$(pi_web_published_host_port)"
+  if [ -n "$PI_WEB_HOST_PORT" ] && http_up "http://127.0.0.1:$PI_WEB_HOST_PORT/"; then
+    if [ "$PI_WEB_PDF_PROXY" = "0" ] || pi_web_has_pdf_proxy "http://127.0.0.1:$PI_WEB_HOST_PORT/"; then
+      log "Attaching to running Pi Web in sandbox '$SANDBOX' (127.0.0.1:$PI_WEB_HOST_PORT -> sandbox:$PI_WEB_PORT)"
       return
     fi
-    log "Pi Web at $url is not running the PDF staging proxy; restarting it"
+    log "Pi Web on 127.0.0.1:$PI_WEB_HOST_PORT is not running the PDF staging proxy; restarting it"
   fi
-  log "Starting Pi Web in sandbox '$SANDBOX' ($UI_PORT -> $PI_WEB_PORT)"
-  local pdf_proxy="/home/agent/.local/bin/pi-web-pdf-proxy.mjs"
-  local use_pdf_proxy=0
+  unpublish_pi_web_ports
+  local pi_web_bin pdf_proxy="/home/agent/.local/bin/pi-web-pdf-proxy.mjs" use_pdf_proxy=0
+  pi_web_bin="$(resolve_sandbox_pi_web_bin)"
+  PI_WEB_HOST_PORT="$(find_free_loopback_port "$PI_WEB_PORT")"
   if [ "$PI_WEB_PDF_PROXY" != "0" ] && sbx exec --no-progress "$SANDBOX" test -f "$pdf_proxy" >/dev/null 2>&1; then
     use_pdf_proxy=1
-    sbx exec --no-progress "$SANDBOX" node "$pdf_proxy" stop --port "$PI_WEB_PORT" >/dev/null 2>&1 || true
+    sbx exec --no-progress "$SANDBOX" node "$pdf_proxy" stop --pi-web-bin "$pi_web_bin" --port "$PI_WEB_PORT" >/dev/null 2>&1 || true
   fi
-  sbx exec --no-progress "$SANDBOX" pi-web stop --port "$PI_WEB_PORT" >/dev/null 2>&1 || true
+  sbx exec --no-progress "$SANDBOX" "$pi_web_bin" stop --port "$PI_WEB_PORT" >/dev/null 2>&1 || true
+  log "Starting Pi Web in sandbox '$SANDBOX' (127.0.0.1:$PI_WEB_HOST_PORT -> sandbox:$PI_WEB_PORT)"
   mkdir -p "$(dirname "$PI_WEB_LOG")"
   local pi_web_env=(
     env
     PI_WEB_HOSTNAME=0.0.0.0 "PORT=$PI_WEB_PORT"
     PI_WEB_NO_OPEN=1 PI_WEB_SKIP_VERSION_CHECK=1
     "PI_WEB_ALLOWED_HOSTS=$PI_WEB_ALLOWED_HOSTS"
+    PI_WEB_APP_NAME="Pi Web Voice"
   )
   local forward_var
   for forward_var in PI_NATIVE_PDF PI_NATIVE_PDF_MAX_MB PI_NATIVE_PDF_MAX_COUNT PI_NATIVE_PDF_MAX_TOTAL_MB; do
@@ -596,18 +686,18 @@ ensure_pi_web() {
   done
   if [ "$use_pdf_proxy" = "1" ]; then
     nohup sbx exec --no-progress "$SANDBOX" "${pi_web_env[@]}" \
-      node "$pdf_proxy" --port "$PI_WEB_PORT" --hostname 0.0.0.0 --no-open \
+      node "$pdf_proxy" --pi-web-bin "$pi_web_bin" --port "$PI_WEB_PORT" --hostname 0.0.0.0 --no-open \
       </dev/null >"$PI_WEB_LOG" 2>&1 &
   else
     nohup sbx exec --no-progress "$SANDBOX" "${pi_web_env[@]}" \
-      pi-web --port "$PI_WEB_PORT" --hostname 0.0.0.0 --no-open \
+      "$pi_web_bin" --port "$PI_WEB_PORT" --hostname 0.0.0.0 --no-open \
       </dev/null >"$PI_WEB_LOG" 2>&1 &
   fi
-  sbx port publish "$SANDBOX" "${UI_PORT}:${PI_WEB_PORT}/tcp4" >/dev/null
-  local _
+  sbx port publish "$SANDBOX" "${PI_WEB_HOST_PORT}:${PI_WEB_PORT}/tcp4" >/dev/null
+  local url="http://127.0.0.1:$PI_WEB_HOST_PORT/" _
   for _ in $(seq 1 60); do
     if http_up "$url"; then
-      log "Pi Web ready at $url"
+      log "Pi Web ready at 127.0.0.1:$PI_WEB_HOST_PORT (sandbox port $PI_WEB_PORT)"
       return
     fi
     sleep 0.5
@@ -617,16 +707,15 @@ ensure_pi_web() {
 
 open_ui() {
   local url
-  url="$(pi_web_url)"
-  if [ "$OPEN_UI" = "1" ]; then
-    case "$(uname -s)" in
-      Darwin) open "$url" ;;
-      Linux) xdg-open "$url" >/dev/null 2>&1 || true ;;
-      *) log "Open Pi Web: $url" ;;
-    esac
-  else
-    log "Pi Web: $url"
+  url="$(ui_url)"
+  log "Pi Web UI: $url"
+  if [ "$OPEN_UI" != "1" ]; then
+    return
   fi
+  case "$(uname -s)" in
+    Darwin) open "$url" ;;
+    Linux) xdg-open "$url" >/dev/null 2>&1 || true ;;
+  esac
 }
 
 main() {
@@ -640,6 +729,9 @@ main() {
   ensure_policy
   configure_pi
   ensure_pi_web
+  if [ "$PI_WEB" = "1" ] && [ "$VOICE" != "0" ]; then
+    start_voice_stack
+  fi
   if [ "$PI_WEB" = "1" ]; then
     open_ui
   fi
@@ -648,6 +740,9 @@ main() {
     sbx run --name "$SANDBOX"
   else
     log "Sandbox '$SANDBOX' is running. Attach with: sbx run --name $SANDBOX"
+    if [ "$PI_WEB" = "1" ] && [ "$VOICE" != "0" ]; then
+      log "Stop the voice containers with: docker rm -f $VOICE_CONTAINER_NAME $SPEECH_CONTAINER_NAME"
+    fi
   fi
 }
 

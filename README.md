@@ -197,7 +197,7 @@ C4Component
 
 ### macOS / Linux setup (Homebrew)
 
-[`run.ps1`](run.ps1) is Windows PowerShell only. On macOS/Linux run [`scripts/launch-locally.sh`](scripts/launch-locally.sh), which installs `sbx` if missing, signs in, starts host Chrome with a persistent CDP profile, reads the provider API key from `.env` (parsed, never sourced) into the `sbx` secret store, creates the sandbox from `ghcr.io/zubtsov/my-pi:latest`, allows the provider host, configures Pi for the selected provider (default `meta/muse-ember-1.1`; `PROVIDER=deepseek` selects `deepseek/deepseek-flash`), starts Pi Web and opens it.
+[`run.ps1`](run.ps1) is Windows PowerShell only. On macOS/Linux run [`scripts/launch-locally.sh`](scripts/launch-locally.sh), which installs `sbx` if missing, signs in, starts host Chrome with a persistent CDP profile, reads the provider API key from `.env` (parsed, never sourced) into the `sbx` secret store, creates the sandbox from `ghcr.io/zubtsov/my-pi:latest`, allows the provider host, configures Pi for the selected provider (default `meta/muse-ember-1.1`; `PROVIDER=deepseek` selects `deepseek/deepseek-flash`), starts Pi Web, starts the same Docker voice stack `run.ps1` does (speech server + `pi-web-voice` gateway) and opens the UI through the gateway at `http://127.0.0.1:7860`. `VOICE=0` skips the voice containers and opens Pi Web directly on its published port.
 
 ```bash
 scripts/launch-locally.sh
@@ -244,10 +244,19 @@ Everything is defaulted and overridable via environment variables:
 | `SKIP_SECRET` | `0` | `1` reuses the existing sbx secret |
 | `POLICY_PRESET` | `balanced` | Global sbx policy on first run |
 | `POLICY_ALLOW` | `$MODEL_PROVIDER_HOST` | Extra egress hosts (space-separated, no wildcard) |
-| `PI_WEB` / `PI_WEB_PORT` / `UI_PORT` | `1` / `30141` / `30141` | Pi Web toggle and ports |
+| `PI_WEB` / `PI_WEB_PORT` | `1` / `30141` | Pi Web toggle and sandbox port (published on the first free loopback port from `PI_WEB_PORT`) |
 | `PI_WEB_PDF_PROXY` | `1` | Set `0` to launch Pi Web directly without the PDF staging proxy |
-| `PI_WEB_ALLOWED_HOSTS` | `127.0.0.1,localhost` | Extra hostnames accepted by Pi Web |
+| `PI_WEB_ALLOWED_HOSTS` | `127.0.0.1,localhost,host.docker.internal` | Extra hostnames accepted by Pi Web |
 | `PI_WEB_LOG` | `$TMPDIR/my-pi-piweb-$SANDBOX.log` | Pi Web log file |
+| `VOICE` | `1` | `0` skips the voice containers (`local-speech-server` + `pi-web-voice`) and opens Pi Web directly |
+| `UI_PORT` | `7860` | Host port of the `pi-web-voice` gateway the browser opens |
+| `SPEECH_PORT` | `7900` | Host port of `local-speech-server` (`127.0.0.1`) |
+| `STT_MODEL` | `tinyasr` | Speech-to-text model; any other model needs the `whisper-cuda` image |
+| `TTS_ENGINE` | `piper` | Text-to-speech engine |
+| `SPEECH_IMAGE` / `VOICE_IMAGE` | `ghcr.io/zubtsov/local-speech-server:latest` / `ghcr.io/zubtsov/pi-web-voice:latest` | Container images |
+| `SPEECH_VOLUME` / `VOICE_VOLUME` | `my-pi-speech-data` / `my-pi-voice-data` | Named volumes holding downloaded voice models and gateway settings |
+| `NO_GPU` | `0` | `1` runs `local-speech-server` on CPU even when the host has an NVIDIA GPU |
+| `VOICE_PLATFORM` | `linux/amd64` on non-amd64 hosts, empty on amd64 | Docker `--platform` for the voice containers (the images are amd64-only) |
 | `OPEN_UI` | `1` | Open Pi Web after launch |
 | `ATTACH` | `0` | `1` attaches to the Pi TUI (`sbx run --name $SANDBOX`) |
 
@@ -255,7 +264,7 @@ Notes:
 
 - The `anthropic` credential warning during `sbx create` is harmless when using a custom provider secret such as Meta or DeepSeek.
 - In non-interactive `sbx exec`, close stdin for `pi -p` runs: `sbx exec my-pi bash -lc 'pi -p "..."' < /dev/null`.
-- The bash launcher does not start the voice containers (`run.ps1`): `ghcr.io/zubtsov/local-speech-server` and `ghcr.io/zubtsov/pi-web-voice` are currently `linux/amd64` only.
+- The bash launcher runs the same voice stack as `run.ps1` (`docker` is required): network `my-pi-voice`, containers `my-pi-speech-<sandbox>` and `my-pi-voice-<sandbox>`, and the same ports, volumes and arguments. It leaves the containers running after it exits (as it leaves the sandbox running); stop them with `docker rm -f my-pi-voice-<sandbox> my-pi-speech-<sandbox>`. The voice images are published for `linux/amd64`; on Apple Silicon Docker Desktop runs them under emulation.
 
 ### Option 2: Full stack with Voice UI one-liner (`run.ps1`) — Docker & Chrome only on host!
 
