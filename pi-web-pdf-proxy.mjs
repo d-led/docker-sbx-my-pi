@@ -139,6 +139,11 @@ const sendJson = (res, status, obj) => {
   res.end(body);
 };
 
+const forwardResponse = (res, upstream) => {
+  res.writeHead(upstream.statusCode, { ...upstream.headers, [PROXY_HDR]: "1" });
+  res.end(upstream.body);
+};
+
 const copyAuthHeaders = (hdrs) => Object.fromEntries(AUTH_HDRS.filter((k) => hdrs[k] !== undefined).map((k) => [k, hdrs[k]]));
 
 function readBody(req, maxBytes) {
@@ -220,6 +225,63 @@ function serveStagedPdf(req, res, { absPath, stat }, reqType) {
   fs.createReadStream(absPath).on("error", () => res.destroy()).pipe(res);
 }
 
+const runUploadCheck = (host, port, pathname, headers, paths) =>
+  callUpstream(host, port, {
+    method: "POST",
+    reqPath: `${pathname}?type=upload-check`,
+    headers: { ...copyAuthHeaders(headers), "content-type": "application/json" },
+    body: Buffer.from(JSON.stringify({ paths }), "utf8"),
+  });
+
+async function parseUploadRequest(req, rawBody) {
+  let fd;
+  try {
+    fd = await new Request("http://127.0.0.1/upload", { method: "POST", headers: { "content-type": req.headers["content-type"] || "" }, body: rawBody }).formData();
+  } catch {
+    return { status: 400, error: "Invalid multipart upload" };
+  }
+  const files = fd.getAll("files").filter((v) => typeof v !== "string");
+  const paths = fd.getAll("paths");
+  if (!files.length || (paths.length && (paths.length !== files.length || paths.some((p) => typeof p !== "string")))) {
+    return { status: 400, error: "Invalid upload request" };
+  }
+  if (files.reduce((s, f) => s + (f.size || 0), 0) > MAX_UPLOAD) {
+    return { status: 413, error: "Uploads must total 100MB or less" };
+  }
+  const items = files.map((file, i) => ({ file, relPath: paths.length ? String(paths[i]) : String(file.name || "") }));
+  return {
+    pdfs: items.filter((it) => isPdfPath(it.relPath)),
+    others: items.filter((it) => !isPdfPath(it.relPath)),
+  };
+}
+
+async function stagePdfUploads(targetDir, pdfs, conflicts, stageRoot) {
+  const uploaded = [], skipped = [], errors = [];
+  for (const it of pdfs) {
+    if (conflicts.has(it.relPath)) { skipped.push(it.relPath); continue; }
+    try {
+      stagePdfBuffer(targetDir, it.relPath, Buffer.from(await it.file.arrayBuffer()), stageRoot);
+      uploaded.push(it.relPath);
+    } catch (err) {
+      errors.push({ name: it.relPath, error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+  return { uploaded, skipped, errors };
+}
+
+async function forwardNonPdfUploads(host, port, req, others) {
+  const sub = new FormData();
+  for (const it of others) sub.append("files", it.file, it.file.name);
+  for (const it of others) sub.append("paths", it.relPath);
+  const resp = new Response(sub);
+  return callUpstream(host, port, {
+    method: "POST",
+    reqPath: req.url,
+    headers: { ...copyAuthHeaders(req.headers), "content-type": resp.headers.get("content-type") || "" },
+    body: Buffer.from(await resp.arrayBuffer()),
+  });
+}
+
 async function handleUpload(req, res, url, host, port, stageRoot) {
   const targetDir = decodeApiFilesPath(url.pathname);
   if (!targetDir) return sendJson(res, 400, { error: "Invalid upload path" });
@@ -231,82 +293,29 @@ async function handleUpload(req, res, url, host, port, stageRoot) {
   // Authenticate/authorize and run upstream CSRF/root checks before buffering
   // large multipart bodies. pi-web rejects empty upload-check paths, so use a
   // harmless non-empty placeholder.
-  const preflight = await callUpstream(host, port, {
-    method: "POST",
-    reqPath: `${url.pathname}?type=upload-check`,
-    headers: { ...copyAuthHeaders(req.headers), "content-type": "application/json" },
-    body: Buffer.from(JSON.stringify({ paths: ["my-pi-upload-preflight.pdf"] }), "utf8"),
-  });
-  if (preflight.statusCode !== 200) {
-    res.writeHead(preflight.statusCode, { ...preflight.headers, [PROXY_HDR]: "1" });
-    return res.end(preflight.body);
-  }
+  const preflight = await runUploadCheck(host, port, url.pathname, req.headers, ["my-pi-upload-preflight.pdf"]);
+  if (preflight.statusCode !== 200) return forwardResponse(res, preflight);
 
   let rawBody;
   try { rawBody = await readBody(req, MAX_BODY); } catch (err) { return sendJson(res, err.statusCode || 413, { error: err.message }); }
 
-  const forwardRaw = async () => {
+  const parsed = await parseUploadRequest(req, rawBody);
+  if (parsed.error) return sendJson(res, parsed.status, { error: parsed.error });
+  const { pdfs, others } = parsed;
+  if (!pdfs.length) {
     const up = await callUpstream(host, port, { method: req.method, reqPath: req.url, headers: req.headers, body: rawBody });
-    res.writeHead(up.statusCode, { ...up.headers, [PROXY_HDR]: "1" });
-    res.end(up.body);
-  };
-
-  let fd;
-  try {
-    fd = await new Request("http://127.0.0.1/upload", { method: "POST", headers: { "content-type": req.headers["content-type"] || "" }, body: rawBody }).formData();
-  } catch { return sendJson(res, 400, { error: "Invalid multipart upload" }); }
-
-  const files = fd.getAll("files").filter((v) => typeof v !== "string");
-  const paths = fd.getAll("paths");
-  if (!files.length || (paths.length && (paths.length !== files.length || paths.some((p) => typeof p !== "string")))) {
-    return sendJson(res, 400, { error: "Invalid upload request" });
+    return forwardResponse(res, up);
   }
-  if (files.reduce((s, f) => s + (f.size || 0), 0) > MAX_UPLOAD) return sendJson(res, 413, { error: "Uploads must total 100MB or less" });
-
-  const items = files.map((file, i) => ({ file, relPath: paths.length ? String(paths[i]) : String(file.name || "") }));
-  const pdfs = items.filter((it) => isPdfPath(it.relPath));
-  const others = items.filter((it) => !isPdfPath(it.relPath));
-  if (!pdfs.length) return forwardRaw();
 
   // Delegate auth, CSRF, allowed-root, path safety, and workspace conflict checks to upstream pi-web.
-  const check = await callUpstream(host, port, {
-    method: "POST",
-    reqPath: `${url.pathname}?type=upload-check`,
-    headers: { ...copyAuthHeaders(req.headers), "content-type": "application/json" },
-    body: Buffer.from(JSON.stringify({ paths: pdfs.map((it) => it.relPath) }), "utf8"),
-  });
-  if (check.statusCode !== 200) {
-    res.writeHead(check.statusCode, { ...check.headers, [PROXY_HDR]: "1" });
-    return res.end(check.body);
-  }
+  const check = await runUploadCheck(host, port, url.pathname, req.headers, pdfs.map((it) => it.relPath));
+  if (check.statusCode !== 200) return forwardResponse(res, check);
   const conflicts = new Set((() => { try { return JSON.parse(check.body.toString("utf8")).conflicts || []; } catch { return []; } })());
 
-  const uploaded = [], skipped = [], errors = [];
-  for (const it of pdfs) {
-    if (conflicts.has(it.relPath)) { skipped.push(it.relPath); continue; }
-    try {
-      stagePdfBuffer(targetDir, it.relPath, Buffer.from(await it.file.arrayBuffer()), stageRoot);
-      uploaded.push(it.relPath);
-    } catch (err) {
-      errors.push({ name: it.relPath, error: err instanceof Error ? err.message : String(err) });
-    }
-  }
-
+  const { uploaded, skipped, errors } = await stagePdfUploads(targetDir, pdfs, conflicts, stageRoot);
   if (others.length) {
-    const sub = new FormData();
-    for (const it of others) sub.append("files", it.file, it.file.name);
-    for (const it of others) sub.append("paths", it.relPath);
-    const resp = new Response(sub);
-    const up = await callUpstream(host, port, {
-      method: "POST",
-      reqPath: req.url,
-      headers: { ...copyAuthHeaders(req.headers), "content-type": resp.headers.get("content-type") || "" },
-      body: Buffer.from(await resp.arrayBuffer()),
-    });
-    if (up.statusCode !== 200 && up.statusCode !== 207) {
-      res.writeHead(up.statusCode, { ...up.headers, [PROXY_HDR]: "1" });
-      return res.end(up.body);
-    }
+    const up = await forwardNonPdfUploads(host, port, req, others);
+    if (up.statusCode !== 200 && up.statusCode !== 207) return forwardResponse(res, up);
     try {
       const d = JSON.parse(up.body.toString("utf8"));
       if (Array.isArray(d.uploaded)) uploaded.push(...d.uploaded);
@@ -401,19 +410,39 @@ function parseArgs(argv) {
   return opts;
 }
 
+async function handleStopCommand(port, piWebBin) {
+  try {
+    const rec = JSON.parse(fs.readFileSync(pidFile(port), "utf8"));
+    await killPid(rec.pid);
+    if (rec.upstreamPort) await runQuiet(piWebBin, ["stop", "--port", String(rec.upstreamPort)]);
+    await killPid(rec.upstreamPid);
+    fs.unlinkSync(pidFile(port));
+  } catch { /* best effort */ }
+  await runQuiet(piWebBin, ["stop", "--port", String(port)]);
+}
+
+async function waitForUpstreamReady(child, upstreamPort, getSpawnError, timeoutMs = 30000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const spawnError = getSpawnError();
+    if (spawnError) throw new Error(`Could not start upstream pi-web: ${spawnError.message}`);
+    if (child.exitCode !== null) throw new Error(`pi-web exited early (code=${child.exitCode})`);
+    const ok = await new Promise((r) => {
+      const s = net.connect({ host: "127.0.0.1", port: upstreamPort });
+      s.once("connect", () => { s.destroy(); r(true); }).once("error", () => { s.destroy(); r(false); });
+    });
+    if (ok) return;
+    await sleep(100);
+  }
+  throw new Error(`Timed out waiting for upstream pi-web on 127.0.0.1:${upstreamPort}`);
+}
+
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
   const piWebBin = opts.piWebBin || process.env.PI_WEB_BIN || ["/usr/local/bin/pi-web", path.join(os.homedir(), ".pi-web-voice-pi-web/node_modules/.bin/pi-web")].find((c) => { try { fs.accessSync(c, fs.constants.X_OK); return true; } catch { return false; } }) || "pi-web";
 
   if (opts.command === "stop") {
-    try {
-      const rec = JSON.parse(fs.readFileSync(pidFile(opts.port), "utf8"));
-      await killPid(rec.pid);
-      if (rec.upstreamPort) await runQuiet(piWebBin, ["stop", "--port", String(rec.upstreamPort)]);
-      await killPid(rec.upstreamPid);
-      fs.unlinkSync(pidFile(opts.port));
-    } catch { /* best effort */ }
-    await runQuiet(piWebBin, ["stop", "--port", String(opts.port)]);
+    await handleStopCommand(opts.port, piWebBin);
     return;
   }
 
@@ -449,20 +478,7 @@ async function main() {
   child.on("exit", (c) => { if (startupComplete && !closing) shutdown(c ?? 0); });
 
   try {
-    const deadline = Date.now() + 30000;
-    let ready = false;
-    while (Date.now() < deadline) {
-      if (spawnError) throw new Error(`Could not start upstream pi-web: ${spawnError.message}`);
-      if (child.exitCode !== null) throw new Error(`pi-web exited early (code=${child.exitCode})`);
-      const ok = await new Promise((r) => {
-        const s = net.connect({ host: "127.0.0.1", port: upstreamPort });
-        s.once("connect", () => { s.destroy(); r(true); }).once("error", () => { s.destroy(); r(false); });
-      });
-      if (ok) { ready = true; break; }
-      await sleep(100);
-    }
-    if (!ready) throw new Error(`Timed out waiting for upstream pi-web on 127.0.0.1:${upstreamPort}`);
-
+    await waitForUpstreamReady(child, upstreamPort, () => spawnError);
     proxy = createPdfProxyServer({ upstreamPort });
     await new Promise((resolve, reject) => proxy.once("error", reject).listen(opts.port, opts.hostname, resolve));
   } catch (err) {

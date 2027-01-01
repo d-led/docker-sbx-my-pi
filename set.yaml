@@ -462,6 +462,15 @@ capabilities:
                 }
               }
 
+              function rewriteCdpJsonBody(body, hostCdpPort, localPort) {
+                const text = body
+                  .toString("utf8")
+                  .replaceAll(`ws://127.0.0.1:${hostCdpPort}/`, `ws://127.0.0.1:${localPort}/`)
+                  .replaceAll(`ws://localhost:${hostCdpPort}/`, `ws://127.0.0.1:${localPort}/`)
+                  .replaceAll(`127.0.0.1:${hostCdpPort}`, `127.0.0.1:${localPort}`);
+                return Buffer.from(text, "utf8");
+              }
+
               /**
                * Local 127.0.0.1:<ephemeral> shim forwarding CDP HTTP + WebSocket to host Chrome.
                */
@@ -489,16 +498,11 @@ capabilities:
                       );
                       const addr = server.address();
                       const localPort = typeof addr === "object" && addr ? addr.port : 0;
-                      let outBody = upstream.body;
                       const ct = (upstream.headers["content-type"] || "").toLowerCase();
-                      if (ct.includes("json") || (req.url || "").startsWith("/json")) {
-                        const text = upstream.body
-                          .toString("utf8")
-                          .replaceAll(`ws://127.0.0.1:${hostCdpPort}/`, `ws://127.0.0.1:${localPort}/`)
-                          .replaceAll(`ws://localhost:${hostCdpPort}/`, `ws://127.0.0.1:${localPort}/`)
-                          .replaceAll(`127.0.0.1:${hostCdpPort}`, `127.0.0.1:${localPort}`);
-                        outBody = Buffer.from(text, "utf8");
-                      }
+                      const outBody =
+                        ct.includes("json") || reqUrl.startsWith("/json")
+                          ? rewriteCdpJsonBody(upstream.body, hostCdpPort, localPort)
+                          : upstream.body;
                       const outHeaders = { ...upstream.headers, "content-length": String(outBody.length) };
                       delete outHeaders["transfer-encoding"];
                       delete outHeaders["connection"];
@@ -698,6 +702,90 @@ capabilities:
                 }
               }
 
+              function createInternalCallBridge(child) {
+                const internalCalls = new Map();
+                const ignoredInternalIds = new Set();
+                const internalPrefix = `__hb_internal_${crypto.randomBytes(8).toString("hex")}_`;
+                let internalSeq = 0;
+
+                const rememberIgnored = (id) => {
+                  if (ignoredInternalIds.size >= 128) {
+                    ignoredInternalIds.delete(ignoredInternalIds.values().next().value);
+                  }
+                  ignoredInternalIds.add(id);
+                };
+
+                return {
+                  send(name, args, hardTimeoutMs) {
+                    return new Promise((resolve) => {
+                      const id = `${internalPrefix}${++internalSeq}`;
+                      const timer = setTimeout(() => {
+                        if (internalCalls.delete(id)) {
+                          rememberIgnored(id);
+                          resolve(null);
+                        }
+                      }, hardTimeoutMs);
+                      internalCalls.set(id, (msg) => {
+                        clearTimeout(timer);
+                        resolve(msg);
+                      });
+                      try {
+                        child.stdin.write(
+                          JSON.stringify({
+                            jsonrpc: "2.0",
+                            id,
+                            method: "tools/call",
+                            params: { name, arguments: args },
+                          }) + "\n"
+                        );
+                      } catch {
+                        clearTimeout(timer);
+                        internalCalls.delete(id);
+                        resolve(null);
+                      }
+                    });
+                  },
+                  handleResponse(msg) {
+                    if (internalCalls.has(msg.id)) {
+                      const resolveInternal = internalCalls.get(msg.id);
+                      internalCalls.delete(msg.id);
+                      resolveInternal(msg);
+                      return true;
+                    }
+                    if (ignoredInternalIds.has(msg.id)) {
+                      ignoredInternalIds.delete(msg.id);
+                      return true;
+                    }
+                    return false;
+                  },
+                  clearAll() {
+                    for (const resolveInternal of internalCalls.values()) resolveInternal(null);
+                    internalCalls.clear();
+                  },
+                };
+              }
+
+              async function waitForPageJsSettle(bridge, pageId, cfg) {
+                const totalMs = Math.round(cfg.jsWaitTimeout * 1000);
+                const quietMs = Math.round(cfg.jsWaitQuiet * 1000);
+                if (totalMs <= 0 || pageId == null) return;
+                const deadline = Date.now() + totalMs;
+
+                for (let attempt = 0; attempt < 3; attempt++) {
+                  const remaining = deadline - Date.now();
+                  if (remaining < 100) return;
+                  const fnSource = buildJsSettleFunction(remaining, Math.min(quietMs, remaining));
+                  const resp = await bridge.send("evaluate_script", { pageId, function: fnSource }, remaining + 1500);
+                  if (!resp) return;
+                  if (isNavigationContextError(resp)) {
+                    const pause = Math.min(300, Math.max(0, deadline - Date.now()));
+                    if (pause > 0) await sleep(pause);
+                    continue;
+                  }
+                  return;
+                }
+              }
+
               async function main() {
                 const cfg = parseArgs(process.argv.slice(2));
                 const { server: shimServer, localPort } = await startCdpShim(cfg.hostCdpHost, cfg.hostCdpPort);
@@ -731,73 +819,7 @@ capabilities:
 
                 // Track pending user tools/call requests and internal JS-settle probes by JSON-RPC id.
                 const pendingCalls = new Map();
-                const internalCalls = new Map();
-                const ignoredInternalIds = new Set();
-                const internalPrefix = `__hb_internal_${crypto.randomBytes(8).toString("hex")}_`;
-                let internalSeq = 0;
-
-                function rememberIgnoredInternalId(id) {
-                  if (ignoredInternalIds.size >= 128) {
-                    const oldest = ignoredInternalIds.values().next().value;
-                    ignoredInternalIds.delete(oldest);
-                  }
-                  ignoredInternalIds.add(id);
-                }
-
-                function sendInternalToolCall(name, args, hardTimeoutMs) {
-                  return new Promise((resolve) => {
-                    const id = `${internalPrefix}${++internalSeq}`;
-                    const timer = setTimeout(() => {
-                      if (internalCalls.delete(id)) {
-                        rememberIgnoredInternalId(id);
-                        resolve(null);
-                      }
-                    }, hardTimeoutMs);
-                    internalCalls.set(id, (msg) => {
-                      clearTimeout(timer);
-                      resolve(msg);
-                    });
-                    try {
-                      child.stdin.write(
-                        JSON.stringify({
-                          jsonrpc: "2.0",
-                          id,
-                          method: "tools/call",
-                          params: { name, arguments: args },
-                        }) + "\n"
-                      );
-                    } catch {
-                      clearTimeout(timer);
-                      internalCalls.delete(id);
-                      resolve(null);
-                    }
-                  });
-                }
-
-                async function waitForPageJsSettle(pageId) {
-                  const totalMs = Math.round(cfg.jsWaitTimeout * 1000);
-                  const quietMs = Math.round(cfg.jsWaitQuiet * 1000);
-                  if (totalMs <= 0 || pageId == null) return;
-                  const deadline = Date.now() + totalMs;
-
-                  for (let attempt = 0; attempt < 3; attempt++) {
-                    const remaining = deadline - Date.now();
-                    if (remaining < 100) return;
-                    const fnSource = buildJsSettleFunction(remaining, Math.min(quietMs, remaining));
-                    const resp = await sendInternalToolCall(
-                      "evaluate_script",
-                      { pageId, function: fnSource },
-                      remaining + 1500
-                    );
-                    if (!resp) return;
-                    if (isNavigationContextError(resp)) {
-                      const pause = Math.min(300, Math.max(0, deadline - Date.now()));
-                      if (pause > 0) await sleep(pause);
-                      continue;
-                    }
-                    return;
-                  }
-                }
+                const internalBridge = createInternalCallBridge(child);
 
                 const childRl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
                 childRl.on("line", (line) => {
@@ -805,16 +827,7 @@ capabilities:
                   try {
                     const msg = JSON.parse(line);
                     if (msg && msg.id !== undefined) {
-                      if (internalCalls.has(msg.id)) {
-                        const resolveInternal = internalCalls.get(msg.id);
-                        internalCalls.delete(msg.id);
-                        resolveInternal(msg);
-                        return;
-                      }
-                      if (ignoredInternalIds.has(msg.id)) {
-                        ignoredInternalIds.delete(msg.id);
-                        return;
-                      }
+                      if (internalBridge.handleResponse(msg)) return;
                       if (pendingCalls.has(msg.id)) {
                         const meta = pendingCalls.get(msg.id);
                         pendingCalls.delete(msg.id);
@@ -863,7 +876,7 @@ capabilities:
                         if (completed) {
                           if (shouldWaitForJsSettle(name, args, completed.msg?.result, cfg)) {
                             const targetPageId = pacer.extractPageId(args);
-                            await waitForPageJsSettle(targetPageId);
+                            await waitForPageJsSettle(internalBridge, targetPageId, cfg);
                           }
                           responseSent = true;
                           process.stdout.write(completed.line + "\n");
@@ -892,8 +905,7 @@ capabilities:
                 const shutdown = (code = 0) => {
                   for (const meta of pendingCalls.values()) meta.resolveDone(null);
                   pendingCalls.clear();
-                  for (const resolveInternal of internalCalls.values()) resolveInternal(null);
-                  internalCalls.clear();
+                  internalBridge.clearAll();
                   try {
                     child.kill();
                   } catch { /* best effort */ }
@@ -1072,6 +1084,11 @@ capabilities:
                 res.end(body);
               };
 
+              const forwardResponse = (res, upstream) => {
+                res.writeHead(upstream.statusCode, { ...upstream.headers, [PROXY_HDR]: "1" });
+                res.end(upstream.body);
+              };
+
               const copyAuthHeaders = (hdrs) => Object.fromEntries(AUTH_HDRS.filter((k) => hdrs[k] !== undefined).map((k) => [k, hdrs[k]]));
 
               function readBody(req, maxBytes) {
@@ -1153,6 +1170,63 @@ capabilities:
                 fs.createReadStream(absPath).on("error", () => res.destroy()).pipe(res);
               }
 
+              const runUploadCheck = (host, port, pathname, headers, paths) =>
+                callUpstream(host, port, {
+                  method: "POST",
+                  reqPath: `${pathname}?type=upload-check`,
+                  headers: { ...copyAuthHeaders(headers), "content-type": "application/json" },
+                  body: Buffer.from(JSON.stringify({ paths }), "utf8"),
+                });
+
+              async function parseUploadRequest(req, rawBody) {
+                let fd;
+                try {
+                  fd = await new Request("http://127.0.0.1/upload", { method: "POST", headers: { "content-type": req.headers["content-type"] || "" }, body: rawBody }).formData();
+                } catch {
+                  return { status: 400, error: "Invalid multipart upload" };
+                }
+                const files = fd.getAll("files").filter((v) => typeof v !== "string");
+                const paths = fd.getAll("paths");
+                if (!files.length || (paths.length && (paths.length !== files.length || paths.some((p) => typeof p !== "string")))) {
+                  return { status: 400, error: "Invalid upload request" };
+                }
+                if (files.reduce((s, f) => s + (f.size || 0), 0) > MAX_UPLOAD) {
+                  return { status: 413, error: "Uploads must total 100MB or less" };
+                }
+                const items = files.map((file, i) => ({ file, relPath: paths.length ? String(paths[i]) : String(file.name || "") }));
+                return {
+                  pdfs: items.filter((it) => isPdfPath(it.relPath)),
+                  others: items.filter((it) => !isPdfPath(it.relPath)),
+                };
+              }
+
+              async function stagePdfUploads(targetDir, pdfs, conflicts, stageRoot) {
+                const uploaded = [], skipped = [], errors = [];
+                for (const it of pdfs) {
+                  if (conflicts.has(it.relPath)) { skipped.push(it.relPath); continue; }
+                  try {
+                    stagePdfBuffer(targetDir, it.relPath, Buffer.from(await it.file.arrayBuffer()), stageRoot);
+                    uploaded.push(it.relPath);
+                  } catch (err) {
+                    errors.push({ name: it.relPath, error: err instanceof Error ? err.message : String(err) });
+                  }
+                }
+                return { uploaded, skipped, errors };
+              }
+
+              async function forwardNonPdfUploads(host, port, req, others) {
+                const sub = new FormData();
+                for (const it of others) sub.append("files", it.file, it.file.name);
+                for (const it of others) sub.append("paths", it.relPath);
+                const resp = new Response(sub);
+                return callUpstream(host, port, {
+                  method: "POST",
+                  reqPath: req.url,
+                  headers: { ...copyAuthHeaders(req.headers), "content-type": resp.headers.get("content-type") || "" },
+                  body: Buffer.from(await resp.arrayBuffer()),
+                });
+              }
+
               async function handleUpload(req, res, url, host, port, stageRoot) {
                 const targetDir = decodeApiFilesPath(url.pathname);
                 if (!targetDir) return sendJson(res, 400, { error: "Invalid upload path" });
@@ -1164,82 +1238,29 @@ capabilities:
                 // Authenticate/authorize and run upstream CSRF/root checks before buffering
                 // large multipart bodies. pi-web rejects empty upload-check paths, so use a
                 // harmless non-empty placeholder.
-                const preflight = await callUpstream(host, port, {
-                  method: "POST",
-                  reqPath: `${url.pathname}?type=upload-check`,
-                  headers: { ...copyAuthHeaders(req.headers), "content-type": "application/json" },
-                  body: Buffer.from(JSON.stringify({ paths: ["my-pi-upload-preflight.pdf"] }), "utf8"),
-                });
-                if (preflight.statusCode !== 200) {
-                  res.writeHead(preflight.statusCode, { ...preflight.headers, [PROXY_HDR]: "1" });
-                  return res.end(preflight.body);
-                }
+                const preflight = await runUploadCheck(host, port, url.pathname, req.headers, ["my-pi-upload-preflight.pdf"]);
+                if (preflight.statusCode !== 200) return forwardResponse(res, preflight);
 
                 let rawBody;
                 try { rawBody = await readBody(req, MAX_BODY); } catch (err) { return sendJson(res, err.statusCode || 413, { error: err.message }); }
 
-                const forwardRaw = async () => {
+                const parsed = await parseUploadRequest(req, rawBody);
+                if (parsed.error) return sendJson(res, parsed.status, { error: parsed.error });
+                const { pdfs, others } = parsed;
+                if (!pdfs.length) {
                   const up = await callUpstream(host, port, { method: req.method, reqPath: req.url, headers: req.headers, body: rawBody });
-                  res.writeHead(up.statusCode, { ...up.headers, [PROXY_HDR]: "1" });
-                  res.end(up.body);
-                };
-
-                let fd;
-                try {
-                  fd = await new Request("http://127.0.0.1/upload", { method: "POST", headers: { "content-type": req.headers["content-type"] || "" }, body: rawBody }).formData();
-                } catch { return sendJson(res, 400, { error: "Invalid multipart upload" }); }
-
-                const files = fd.getAll("files").filter((v) => typeof v !== "string");
-                const paths = fd.getAll("paths");
-                if (!files.length || (paths.length && (paths.length !== files.length || paths.some((p) => typeof p !== "string")))) {
-                  return sendJson(res, 400, { error: "Invalid upload request" });
+                  return forwardResponse(res, up);
                 }
-                if (files.reduce((s, f) => s + (f.size || 0), 0) > MAX_UPLOAD) return sendJson(res, 413, { error: "Uploads must total 100MB or less" });
-
-                const items = files.map((file, i) => ({ file, relPath: paths.length ? String(paths[i]) : String(file.name || "") }));
-                const pdfs = items.filter((it) => isPdfPath(it.relPath));
-                const others = items.filter((it) => !isPdfPath(it.relPath));
-                if (!pdfs.length) return forwardRaw();
 
                 // Delegate auth, CSRF, allowed-root, path safety, and workspace conflict checks to upstream pi-web.
-                const check = await callUpstream(host, port, {
-                  method: "POST",
-                  reqPath: `${url.pathname}?type=upload-check`,
-                  headers: { ...copyAuthHeaders(req.headers), "content-type": "application/json" },
-                  body: Buffer.from(JSON.stringify({ paths: pdfs.map((it) => it.relPath) }), "utf8"),
-                });
-                if (check.statusCode !== 200) {
-                  res.writeHead(check.statusCode, { ...check.headers, [PROXY_HDR]: "1" });
-                  return res.end(check.body);
-                }
+                const check = await runUploadCheck(host, port, url.pathname, req.headers, pdfs.map((it) => it.relPath));
+                if (check.statusCode !== 200) return forwardResponse(res, check);
                 const conflicts = new Set((() => { try { return JSON.parse(check.body.toString("utf8")).conflicts || []; } catch { return []; } })());
 
-                const uploaded = [], skipped = [], errors = [];
-                for (const it of pdfs) {
-                  if (conflicts.has(it.relPath)) { skipped.push(it.relPath); continue; }
-                  try {
-                    stagePdfBuffer(targetDir, it.relPath, Buffer.from(await it.file.arrayBuffer()), stageRoot);
-                    uploaded.push(it.relPath);
-                  } catch (err) {
-                    errors.push({ name: it.relPath, error: err instanceof Error ? err.message : String(err) });
-                  }
-                }
-
+                const { uploaded, skipped, errors } = await stagePdfUploads(targetDir, pdfs, conflicts, stageRoot);
                 if (others.length) {
-                  const sub = new FormData();
-                  for (const it of others) sub.append("files", it.file, it.file.name);
-                  for (const it of others) sub.append("paths", it.relPath);
-                  const resp = new Response(sub);
-                  const up = await callUpstream(host, port, {
-                    method: "POST",
-                    reqPath: req.url,
-                    headers: { ...copyAuthHeaders(req.headers), "content-type": resp.headers.get("content-type") || "" },
-                    body: Buffer.from(await resp.arrayBuffer()),
-                  });
-                  if (up.statusCode !== 200 && up.statusCode !== 207) {
-                    res.writeHead(up.statusCode, { ...up.headers, [PROXY_HDR]: "1" });
-                    return res.end(up.body);
-                  }
+                  const up = await forwardNonPdfUploads(host, port, req, others);
+                  if (up.statusCode !== 200 && up.statusCode !== 207) return forwardResponse(res, up);
                   try {
                     const d = JSON.parse(up.body.toString("utf8"));
                     if (Array.isArray(d.uploaded)) uploaded.push(...d.uploaded);
@@ -1334,19 +1355,39 @@ capabilities:
                 return opts;
               }
 
+              async function handleStopCommand(port, piWebBin) {
+                try {
+                  const rec = JSON.parse(fs.readFileSync(pidFile(port), "utf8"));
+                  await killPid(rec.pid);
+                  if (rec.upstreamPort) await runQuiet(piWebBin, ["stop", "--port", String(rec.upstreamPort)]);
+                  await killPid(rec.upstreamPid);
+                  fs.unlinkSync(pidFile(port));
+                } catch { /* best effort */ }
+                await runQuiet(piWebBin, ["stop", "--port", String(port)]);
+              }
+
+              async function waitForUpstreamReady(child, upstreamPort, getSpawnError, timeoutMs = 30000) {
+                const deadline = Date.now() + timeoutMs;
+                while (Date.now() < deadline) {
+                  const spawnError = getSpawnError();
+                  if (spawnError) throw new Error(`Could not start upstream pi-web: ${spawnError.message}`);
+                  if (child.exitCode !== null) throw new Error(`pi-web exited early (code=${child.exitCode})`);
+                  const ok = await new Promise((r) => {
+                    const s = net.connect({ host: "127.0.0.1", port: upstreamPort });
+                    s.once("connect", () => { s.destroy(); r(true); }).once("error", () => { s.destroy(); r(false); });
+                  });
+                  if (ok) return;
+                  await sleep(100);
+                }
+                throw new Error(`Timed out waiting for upstream pi-web on 127.0.0.1:${upstreamPort}`);
+              }
+
               async function main() {
                 const opts = parseArgs(process.argv.slice(2));
                 const piWebBin = opts.piWebBin || process.env.PI_WEB_BIN || ["/usr/local/bin/pi-web", path.join(os.homedir(), ".pi-web-voice-pi-web/node_modules/.bin/pi-web")].find((c) => { try { fs.accessSync(c, fs.constants.X_OK); return true; } catch { return false; } }) || "pi-web";
 
                 if (opts.command === "stop") {
-                  try {
-                    const rec = JSON.parse(fs.readFileSync(pidFile(opts.port), "utf8"));
-                    await killPid(rec.pid);
-                    if (rec.upstreamPort) await runQuiet(piWebBin, ["stop", "--port", String(rec.upstreamPort)]);
-                    await killPid(rec.upstreamPid);
-                    fs.unlinkSync(pidFile(opts.port));
-                  } catch { /* best effort */ }
-                  await runQuiet(piWebBin, ["stop", "--port", String(opts.port)]);
+                  await handleStopCommand(opts.port, piWebBin);
                   return;
                 }
 
@@ -1382,20 +1423,7 @@ capabilities:
                 child.on("exit", (c) => { if (startupComplete && !closing) shutdown(c ?? 0); });
 
                 try {
-                  const deadline = Date.now() + 30000;
-                  let ready = false;
-                  while (Date.now() < deadline) {
-                    if (spawnError) throw new Error(`Could not start upstream pi-web: ${spawnError.message}`);
-                    if (child.exitCode !== null) throw new Error(`pi-web exited early (code=${child.exitCode})`);
-                    const ok = await new Promise((r) => {
-                      const s = net.connect({ host: "127.0.0.1", port: upstreamPort });
-                      s.once("connect", () => { s.destroy(); r(true); }).once("error", () => { s.destroy(); r(false); });
-                    });
-                    if (ok) { ready = true; break; }
-                    await sleep(100);
-                  }
-                  if (!ready) throw new Error(`Timed out waiting for upstream pi-web on 127.0.0.1:${upstreamPort}`);
-
+                  await waitForUpstreamReady(child, upstreamPort, () => spawnError);
                   proxy = createPdfProxyServer({ upstreamPort });
                   await new Promise((resolve, reject) => proxy.once("error", reject).listen(opts.port, opts.hostname, resolve));
                 } catch (err) {
@@ -1516,24 +1544,35 @@ capabilities:
                 return null;
               }
 
+              function resolveGuidanceTemplate(text, { kitPath = DEFAULT_KIT_PATH, fallbackToBundled = true } = {}) {
+                const sbxMatch = SBX_GUIDANCE_RE.exec(text);
+                if (sbxMatch) {
+                  return extractMyPiGuidance(sbxMatch[0]) || (fallbackToBundled ? loadBundledGuidance(kitPath) : null);
+                }
+                if (MY_PI_GUIDANCE_RE.test(text)) {
+                  return extractMyPiGuidance(text) || (fallbackToBundled ? loadBundledGuidance(kitPath) : null);
+                }
+                if (SANDBOX_ENV_SECTION_RE.test(text)) {
+                  return fallbackToBundled ? loadBundledGuidance(kitPath) : null;
+                }
+                return null;
+              }
+
               export function syncAgentsFile({
                 agentsPath = DEFAULT_AGENTS_PATH,
                 kitPath = DEFAULT_KIT_PATH,
                 sandboxName = process.env.SANDBOX_NAME,
+                guidance = null,
               } = {}) {
                 if (!fs.existsSync(agentsPath)) return false;
                 const cur = fs.readFileSync(agentsPath, "utf8");
-                const sbxMatch = SBX_GUIDANCE_RE.exec(cur);
-                let template = null;
-                if (sbxMatch) {
-                  template = extractMyPiGuidance(sbxMatch[0]) || loadBundledGuidance(kitPath);
-                } else if (MY_PI_GUIDANCE_RE.test(cur)) {
-                  template = extractMyPiGuidance(cur) || loadBundledGuidance(kitPath);
-                } else if (SANDBOX_ENV_SECTION_RE.test(cur)) {
-                  template = loadBundledGuidance(kitPath);
-                } else {
-                  return false;
-                }
+                const hasGuidanceTarget =
+                  SBX_GUIDANCE_RE.test(cur) || MY_PI_GUIDANCE_RE.test(cur) || SANDBOX_ENV_SECTION_RE.test(cur);
+                if (!hasGuidanceTarget) return false;
+                const template =
+                  typeof guidance === "string" && guidance.trim()
+                    ? guidance
+                    : resolveGuidanceTemplate(cur, { kitPath, fallbackToBundled: true });
                 if (!template) return false;
                 const rendered = renderGuidance(template, sandboxName);
                 const next = replaceGuidanceInText(cur, rendered);
@@ -1569,20 +1608,15 @@ capabilities:
               ) {
                 if (!file || typeof file.content !== "string") return file;
                 let content = file.content;
-                const sbxMatch = SBX_GUIDANCE_RE.exec(content);
-                if (sbxMatch) {
-                  const template = extractMyPiGuidance(sbxMatch[0]) || loadBundledGuidance(kitPath);
+                const hasMarkers = SBX_GUIDANCE_RE.test(content) || MY_PI_GUIDANCE_RE.test(content);
+                if (hasMarkers) {
+                  const template = resolveGuidanceTemplate(content, {
+                    kitPath,
+                    fallbackToBundled: SBX_GUIDANCE_RE.test(content),
+                  });
                   if (!template) return file;
-                  const rendered = renderGuidance(template, sandboxName);
-                  const next = replaceGuidanceInText(content, rendered);
+                  const next = replaceGuidanceInText(content, renderGuidance(template, sandboxName));
                   if (next !== null) content = next;
-                } else if (MY_PI_GUIDANCE_RE.test(content)) {
-                  const template = extractMyPiGuidance(content);
-                  if (template) {
-                    const rendered = renderGuidance(template, sandboxName);
-                    const next = replaceGuidanceInText(content, rendered);
-                    if (next !== null) content = next;
-                  }
                 } else if (SANDBOX_ENV_SECTION_RE.test(content)) {
                   content = content
                     .replace(SANDBOX_ENV_SECTION_RE, (section) => renderGuidance(section, sandboxName))
@@ -1793,6 +1827,10 @@ capabilities:
                   .slice(0, 16);
               }
 
+              function isPdfPath(p) {
+                return typeof p === "string" && p.toLowerCase().endsWith(".pdf");
+              }
+
               function isOutsideRelative(rel) {
                 return !rel || rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel);
               }
@@ -1814,7 +1852,7 @@ capabilities:
 
               export function resolveStagedPdfPath(rawPath, cwd, stageRoot = getPdfStageRoot()) {
                 const absPath = resolveCandidatePath(rawPath, cwd);
-                if (!absPath || !absPath.toLowerCase().endsWith(".pdf")) return null;
+                if (!absPath || !isPdfPath(absPath)) return null;
                 const baseCwd = path.resolve(cwd || process.cwd());
                 const rel = path.relative(baseCwd, absPath);
                 if (isOutsideRelative(rel)) return null;
@@ -1824,8 +1862,8 @@ capabilities:
                 return stagedAbs;
               }
 
-              function loadPdfFromExactPath(absPath, maxBytes, enforceParentDir = null) {
-                if (!absPath || !absPath.toLowerCase().endsWith(".pdf")) return null;
+              function validateLoadablePdf(absPath, maxBytes, enforceParentDir = null, { checkHeader = false } = {}) {
+                if (!isPdfPath(absPath)) return null;
                 let stat;
                 try {
                   stat = fs.statSync(absPath);
@@ -1833,7 +1871,6 @@ capabilities:
                   return null;
                 }
                 if (!stat.isFile() || stat.size <= 0 || stat.size > maxBytes) return null;
-
                 let resolvedPath = absPath;
                 if (enforceParentDir) {
                   try {
@@ -1845,9 +1882,33 @@ capabilities:
                     return null;
                   }
                 }
+                if (checkHeader) {
+                  let fd = null;
+                  try {
+                    fd = fs.openSync(resolvedPath, "r");
+                    const header = Buffer.alloc(PDF_HEADER.length);
+                    const read = fs.readSync(fd, header, 0, PDF_HEADER.length, 0);
+                    if (read !== PDF_HEADER.length || !header.equals(PDF_HEADER)) return null;
+                  } catch {
+                    return null;
+                  } finally {
+                    if (fd !== null) {
+                      try {
+                        fs.closeSync(fd);
+                      } catch { /* best effort */ }
+                    }
+                  }
+                }
+                return { absPath: resolvedPath, size: stat.size, mtimeMs: stat.mtimeMs };
+              }
+
+              function loadPdfFromExactPath(absPath, maxBytes, enforceParentDir = null) {
+                const validated = validateLoadablePdf(absPath, maxBytes, enforceParentDir);
+                if (!validated) return null;
+                const { absPath: resolvedPath, size, mtimeMs } = validated;
 
                 const cached = pdfCache.get(resolvedPath);
-                if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+                if (cached && cached.mtimeMs === mtimeMs && cached.size === size) {
                   pdfCache.delete(resolvedPath);
                   pdfCache.set(resolvedPath, cached);
                   return cached;
@@ -1866,8 +1927,8 @@ capabilities:
                 const entry = {
                   absPath: resolvedPath,
                   filename: path.basename(resolvedPath),
-                  size: stat.size,
-                  mtimeMs: stat.mtimeMs,
+                  size,
+                  mtimeMs,
                   base64: buf.toString("base64"),
                 };
                 const previous = pdfCache.get(resolvedPath);
@@ -1884,53 +1945,15 @@ capabilities:
                 return entry;
               }
 
-              function statLoadablePdfPath(absPath, maxBytes, enforceParentDir = null) {
-                if (!absPath || !absPath.toLowerCase().endsWith(".pdf")) return null;
-                let stat;
-                try {
-                  stat = fs.statSync(absPath);
-                } catch {
-                  return null;
-                }
-                if (!stat.isFile() || stat.size <= 0 || stat.size > maxBytes) return null;
-                let resolvedPath = absPath;
-                if (enforceParentDir) {
-                  try {
-                    const realBase = fs.realpathSync(enforceParentDir);
-                    const realTarget = fs.realpathSync(absPath);
-                    if (!isPathInsideDir(realBase, realTarget)) return null;
-                    resolvedPath = realTarget;
-                  } catch {
-                    return null;
-                  }
-                }
-                let fd = null;
-                try {
-                  fd = fs.openSync(resolvedPath, "r");
-                  const header = Buffer.alloc(PDF_HEADER.length);
-                  const read = fs.readSync(fd, header, 0, PDF_HEADER.length, 0);
-                  if (read !== PDF_HEADER.length || !header.equals(PDF_HEADER)) return null;
-                } catch {
-                  return null;
-                } finally {
-                  if (fd !== null) {
-                    try {
-                      fs.closeSync(fd);
-                    } catch { /* best effort */ }
-                  }
-                }
-                return { absPath: resolvedPath, size: stat.size };
-              }
-
               function preparePdfCandidate(rawPath, cwd, maxBytes = getMaxPdfBytes()) {
                 const absPath = resolveCandidatePath(rawPath, cwd);
-                const direct = statLoadablePdfPath(absPath, maxBytes);
+                const direct = validateLoadablePdf(absPath, maxBytes, null, { checkHeader: true });
                 if (direct) return direct;
                 const stageRoot = getPdfStageRoot();
                 const stagedPath = resolveStagedPdfPath(rawPath, cwd, stageRoot);
                 if (!stagedPath) return null;
                 const bucketDir = path.join(stageRoot, getCwdStageBucket(cwd || process.cwd()));
-                return statLoadablePdfPath(stagedPath, maxBytes, bucketDir);
+                return validateLoadablePdf(stagedPath, maxBytes, bucketDir, { checkHeader: true });
               }
 
               export function loadPdfFile(rawPath, cwd, maxBytes = getMaxPdfBytes()) {
@@ -2007,7 +2030,7 @@ capabilities:
               function resolveReadPdfPaths(rawArgs, cwd) {
                 const args = parseToolArgsObject(rawArgs);
                 const rawPath = args?.path;
-                if (typeof rawPath !== "string" || !rawPath.toLowerCase().endsWith(".pdf")) return null;
+                if (!isPdfPath(rawPath)) return null;
                 const allowed = new Set();
                 const direct = resolveCandidatePath(rawPath, cwd);
                 if (direct) allowed.add(direct);
@@ -2067,7 +2090,7 @@ capabilities:
                 return pdfs;
               }
 
-              function hasPdfBlock(items, _api, pdf) {
+              function hasPdfBlock(items, pdf) {
                 if (!Array.isArray(items)) return false;
                 const dataUrl = `data:application/pdf;base64,${pdf.base64}`;
                 return items.some((b) => {
@@ -2140,12 +2163,6 @@ capabilities:
                 let totalBytes = 0;
                 let reservedBytes = 0;
                 return {
-                  has(pdf) {
-                    return Boolean(pdf) && seen.has(pdf.base64);
-                  },
-                  markExisting(pdf) {
-                    if (pdf) seen.add(pdf.base64);
-                  },
                   reserve(candidate) {
                     if (!candidate) return false;
                     if (reservations.has(candidate.absPath)) return true;
@@ -2160,11 +2177,11 @@ capabilities:
                     reservedBytes -= reservations.get(absPath) || 0;
                     reservations.delete(absPath);
                   },
-                  tryAttach(pdf, items, api) {
+                  tryAttach(pdf, items) {
                     if (!pdf) return false;
                     this.release(pdf.absPath);
                     if (seen.has(pdf.base64)) return false;
-                    if (hasPdfBlock(items, api, pdf)) {
+                    if (hasPdfBlock(items, pdf)) {
                       seen.add(pdf.base64);
                       return false;
                     }
@@ -2177,319 +2194,272 @@ capabilities:
                 };
               }
 
+              function extractTextContent(content, textType) {
+                if (typeof content === "string") return content;
+                if (!Array.isArray(content)) return "";
+                return content
+                  .filter((c) => c?.type === textType && typeof c.text === "string")
+                  .map((c) => c.text)
+                  .join("\n");
+              }
+
+              function appendPdfBlocks(content, pdfs, api, tracker, textType) {
+                const base =
+                  typeof content === "string"
+                    ? [{ type: textType, text: content }]
+                    : Array.isArray(content)
+                      ? [...content]
+                      : [];
+                let added = false;
+                for (const pdf of pdfs) {
+                  if (!tracker.tryAttach(pdf, base)) continue;
+                  base.push(makeProviderPdfBlock(api, pdf));
+                  added = true;
+                }
+                return added ? base : null;
+              }
+
+              function attachOpenAiResponses(payload, api, cwd, attachments) {
+                const readPdfCalls = new Map();
+                for (const item of payload.input) {
+                  if (item?.type === "function_call" && item.name === "read" && item.call_id) {
+                    const expected = resolveReadPdfPaths(item.arguments, cwd);
+                    if (expected) readPdfCalls.set(item.call_id, expected);
+                  }
+                }
+
+                let changed = false;
+                const nextInput = payload.input.map((item) => {
+                  if (!item || typeof item !== "object") return item;
+
+                  if (item.role === "user") {
+                    const text = extractTextContent(item.content, "input_text");
+                    const pdfs = collectPdfsFromText(text, cwd, { mentions: true, markers: false, tracker: attachments });
+                    if (!pdfs.length) return item;
+                    const nextContent = appendPdfBlocks(item.content, pdfs, api, attachments, "input_text");
+                    if (!nextContent) return item;
+                    changed = true;
+                    return { ...item, content: nextContent };
+                  }
+
+                  if (item.type === "function_call_output") {
+                    const expectedAbs = item.call_id ? readPdfCalls.get(item.call_id) : null;
+                    if (!expectedAbs) return item;
+                    const markedAbs = extractTrustedReadMarkerPath(extractTextContent(item.output, "input_text"), expectedAbs, cwd);
+                    const pdf = markedAbs ? loadPdfForAttachment(markedAbs, cwd, attachments) : null;
+                    if (!pdf) return item;
+                    const nextOutput = appendPdfBlocks(item.output, [pdf], api, attachments, "input_text");
+                    if (!nextOutput) return item;
+                    changed = true;
+                    return { ...item, output: nextOutput };
+                  }
+
+                  return item;
+                });
+                return changed ? { ...payload, input: nextInput } : undefined;
+              }
+
+              function attachAnthropicMessages(payload, api, cwd, attachments) {
+                const readPdfCalls = new Map();
+                for (const msg of payload.messages) {
+                  if (msg?.role !== "assistant" || !Array.isArray(msg.content)) continue;
+                  for (const block of msg.content) {
+                    if (block?.type === "tool_use" && block.name === "read" && block.id) {
+                      const expected = resolveReadPdfPaths(block.input, cwd);
+                      if (expected) readPdfCalls.set(block.id, expected);
+                    }
+                  }
+                }
+
+                let changed = false;
+                const nextMessages = payload.messages.map((msg) => {
+                  if (!msg || msg.role !== "user") return msg;
+                  if (typeof msg.content === "string") {
+                    const pdfs = collectPdfsFromText(msg.content, cwd, { mentions: true, markers: false, tracker: attachments });
+                    const nextContent = appendPdfBlocks(msg.content, pdfs, api, attachments, "text");
+                    if (!nextContent) return msg;
+                    changed = true;
+                    return { ...msg, content: nextContent };
+                  }
+                  if (!Array.isArray(msg.content)) return msg;
+
+                  let msgChanged = false;
+                  const extraUserDocs = [];
+                  const nextContent = msg.content.map((block) => {
+                    if (!block || typeof block !== "object") return block;
+                    if (block.type === "text" && typeof block.text === "string") {
+                      extraUserDocs.push(...collectPdfsFromText(block.text, cwd, { mentions: true, markers: false, tracker: attachments }));
+                      return block;
+                    }
+                    if (block.type === "tool_result") {
+                      const expectedAbs = block.tool_use_id ? readPdfCalls.get(block.tool_use_id) : null;
+                      if (!expectedAbs) return block;
+                      const markedAbs = extractTrustedReadMarkerPath(extractTextContent(block.content, "text"), expectedAbs, cwd);
+                      const pdf = markedAbs ? loadPdfForAttachment(markedAbs, cwd, attachments) : null;
+                      if (!pdf) return block;
+                      const updated = appendPdfBlocks(block.content, [pdf], api, attachments, "text");
+                      if (updated) {
+                        msgChanged = true;
+                        return { ...block, content: updated };
+                      }
+                    }
+                    return block;
+                  });
+
+                  for (const pdf of extraUserDocs) {
+                    if (!attachments.tryAttach(pdf, nextContent)) continue;
+                    nextContent.push(makeProviderPdfBlock(api, pdf));
+                    msgChanged = true;
+                  }
+                  if (!msgChanged) return msg;
+                  changed = true;
+                  return { ...msg, content: nextContent };
+                });
+                return changed ? { ...payload, messages: nextMessages } : undefined;
+              }
+
+              function attachGoogleContents(payload, api, cwd, attachments) {
+                const readPdfCallsById = new Map();
+                const readPdfPaths = new Set();
+                for (const turn of payload.contents) {
+                  if (!turn || turn.role !== "model" || !Array.isArray(turn.parts)) continue;
+                  for (const part of turn.parts) {
+                    const fc = part?.functionCall;
+                    if (fc?.name === "read") {
+                      const expected = resolveReadPdfPaths(fc.args, cwd);
+                      if (expected) {
+                        for (const p of expected) readPdfPaths.add(p);
+                        if (fc.id) readPdfCallsById.set(fc.id, expected);
+                      }
+                    }
+                  }
+                }
+
+                let changed = false;
+                const nextContents = payload.contents.map((turn) => {
+                  if (!turn || !Array.isArray(turn.parts)) return turn;
+                  const pdfs = [];
+                  const seen = new Set();
+                  for (const part of turn.parts) {
+                    if (turn.role === "user" && typeof part?.text === "string") {
+                      for (const pdf of collectPdfsFromText(part.text, cwd, { mentions: true, markers: false, tracker: attachments })) {
+                        if (!seen.has(pdf.absPath)) {
+                          seen.add(pdf.absPath);
+                          pdfs.push(pdf);
+                        }
+                      }
+                    } else if (part?.functionResponse?.name === "read" && part.functionResponse.response) {
+                      const fr = part.functionResponse;
+                      const expectedById = fr.id ? readPdfCallsById.get(fr.id) : null;
+                      for (const str of collectResponseStrings(fr.response)) {
+                        const m = TRUSTED_READ_MARKER_RE.exec(str);
+                        if (!m) continue;
+                        const markedAbs = resolveCandidatePath(m[1], cwd);
+                        if (!markedAbs) continue;
+                        if (expectedById ? !expectedById.has(markedAbs) : !readPdfPaths.has(markedAbs)) continue;
+                        const pdf = loadPdfForAttachment(markedAbs, cwd, attachments);
+                        if (pdf && !seen.has(pdf.absPath)) {
+                          seen.add(pdf.absPath);
+                          pdfs.push(pdf);
+                        }
+                      }
+                    }
+                  }
+                  const toAdd = pdfs.filter((pdf) => attachments.tryAttach(pdf, turn.parts));
+                  if (!toAdd.length) return turn;
+                  changed = true;
+                  return { ...turn, parts: [...turn.parts, ...toAdd.map((p) => makeProviderPdfBlock(api, p))] };
+                });
+                return changed ? { ...payload, contents: nextContents } : undefined;
+              }
+
+              function attachOpenAiCompletions(payload, api, cwd, attachments) {
+                const readPdfCalls = new Map();
+                for (const msg of payload.messages) {
+                  if (msg?.role !== "assistant" || !Array.isArray(msg.tool_calls)) continue;
+                  for (const tc of msg.tool_calls) {
+                    if (tc?.function?.name === "read" && tc.id) {
+                      const expected = resolveReadPdfPaths(tc.function.arguments, cwd);
+                      if (expected) readPdfCalls.set(tc.id, expected);
+                    }
+                  }
+                }
+
+                let changed = false;
+                const nextMessages = [];
+                const pendingToolPdfs = [];
+                const flushToolPdfs = () => {
+                  if (!pendingToolPdfs.length) return;
+                  nextMessages.push(...pendingToolPdfs);
+                  pendingToolPdfs.length = 0;
+                };
+                for (const msg of payload.messages) {
+                  if (!msg || typeof msg !== "object") {
+                    flushToolPdfs();
+                    nextMessages.push(msg);
+                    continue;
+                  }
+                  if (msg.role === "tool") {
+                    nextMessages.push(msg);
+                    if (typeof msg.content === "string") {
+                      const expectedAbs = msg.tool_call_id ? readPdfCalls.get(msg.tool_call_id) : null;
+                      if (expectedAbs) {
+                        const markedAbs = extractTrustedReadMarkerPath(msg.content, expectedAbs, cwd);
+                        const pdf = markedAbs ? loadPdfForAttachment(markedAbs, cwd, attachments) : null;
+                        if (pdf && attachments.tryAttach(pdf, null)) {
+                          changed = true;
+                          pendingToolPdfs.push({
+                            role: "user",
+                            content: [
+                              { type: "text", text: `Attached PDF from read tool: ${pdf.filename}` },
+                              makeProviderPdfBlock(api, pdf),
+                            ],
+                          });
+                        }
+                      }
+                    }
+                    continue;
+                  }
+                  flushToolPdfs();
+                  if (msg.role === "user") {
+                    const text = extractTextContent(msg.content, "text");
+                    const pdfs = collectPdfsFromText(text, cwd, { mentions: true, markers: false, tracker: attachments });
+                    const nextContent = pdfs.length ? appendPdfBlocks(msg.content, pdfs, api, attachments, "text") : null;
+                    if (nextContent) {
+                      changed = true;
+                      nextMessages.push({ ...msg, content: nextContent });
+                    } else {
+                      nextMessages.push(msg);
+                    }
+                    continue;
+                  }
+                  nextMessages.push(msg);
+                }
+                flushToolPdfs();
+                return changed ? { ...payload, messages: nextMessages } : undefined;
+              }
+
               export function attachPdfsToPayload(payload, api, cwd) {
                 if (!payload || typeof payload !== "object") return undefined;
                 const attachments = createAttachmentTracker(payload);
 
-                // 1. OpenAI Responses API (Meta muse-ember-1.1 / muse-*, OpenAI Responses, Azure Responses)
                 if (
                   (api === "openai-responses" ||
                     api === "azure-openai-responses" ||
                     api === "openai-codex-responses") &&
                   Array.isArray(payload.input)
                 ) {
-                  const readPdfCalls = new Map();
-                  for (const item of payload.input) {
-                    if (item?.type === "function_call" && item.name === "read" && item.call_id) {
-                      const expected = resolveReadPdfPaths(item.arguments, cwd);
-                      if (expected) readPdfCalls.set(item.call_id, expected);
-                    }
-                  }
-
-                  let changed = false;
-                  const nextInput = payload.input.map((item) => {
-                    if (!item || typeof item !== "object") return item;
-
-                    if (item.role === "user") {
-                      const text =
-                        typeof item.content === "string"
-                          ? item.content
-                          : Array.isArray(item.content)
-                            ? item.content
-                                .filter((c) => c?.type === "input_text" && typeof c.text === "string")
-                                .map((c) => c.text)
-                                .join("\n")
-                            : "";
-                      const pdfs = collectPdfsFromText(text, cwd, { mentions: true, markers: false, tracker: attachments });
-                      if (!pdfs.length) return item;
-                      const baseContent =
-                        typeof item.content === "string"
-                          ? [{ type: "input_text", text: item.content }]
-                          : Array.isArray(item.content)
-                            ? [...item.content]
-                            : [];
-                      let itemChanged = false;
-                      for (const pdf of pdfs) {
-                        if (!attachments.tryAttach(pdf, baseContent, api)) continue;
-                        baseContent.push(makeProviderPdfBlock(api, pdf));
-                        itemChanged = true;
-                      }
-                      if (!itemChanged) return item;
-                      changed = true;
-                      return { ...item, content: baseContent };
-                    }
-
-                    if (item.type === "function_call_output") {
-                      const expectedAbs = item.call_id ? readPdfCalls.get(item.call_id) : null;
-                      if (!expectedAbs) return item;
-                      const text =
-                        typeof item.output === "string"
-                          ? item.output
-                          : Array.isArray(item.output)
-                            ? item.output
-                                .filter((c) => c?.type === "input_text" && typeof c.text === "string")
-                                .map((c) => c.text)
-                                .join("\n")
-                            : "";
-                      const markedAbs = extractTrustedReadMarkerPath(text, expectedAbs, cwd);
-                      const pdf = markedAbs ? loadPdfForAttachment(markedAbs, cwd, attachments) : null;
-                      if (!pdf) return item;
-                      const baseOutput =
-                        typeof item.output === "string"
-                          ? [{ type: "input_text", text: item.output }]
-                          : Array.isArray(item.output)
-                            ? [...item.output]
-                            : [];
-                      if (!attachments.tryAttach(pdf, baseOutput, api)) return item;
-                      baseOutput.push(makeProviderPdfBlock(api, pdf));
-                      changed = true;
-                      return { ...item, output: baseOutput };
-                    }
-
-                    return item;
-                  });
-                  return changed ? { ...payload, input: nextInput } : undefined;
+                  return attachOpenAiResponses(payload, api, cwd, attachments);
                 }
-
-                // 2. Anthropic Messages API
                 if (api === "anthropic-messages" && Array.isArray(payload.messages)) {
-                  const readPdfCalls = new Map();
-                  for (const msg of payload.messages) {
-                    if (msg?.role !== "assistant" || !Array.isArray(msg.content)) continue;
-                    for (const block of msg.content) {
-                      if (block?.type === "tool_use" && block.name === "read" && block.id) {
-                        const expected = resolveReadPdfPaths(block.input, cwd);
-                        if (expected) readPdfCalls.set(block.id, expected);
-                      }
-                    }
-                  }
-
-                  let changed = false;
-                  const nextMessages = payload.messages.map((msg) => {
-                    if (!msg || msg.role !== "user") return msg;
-                    if (typeof msg.content === "string") {
-                      const pdfs = collectPdfsFromText(msg.content, cwd, { mentions: true, markers: false, tracker: attachments }).filter((p) =>
-                        attachments.tryAttach(p, null, api)
-                      );
-                      if (!pdfs.length) return msg;
-                      changed = true;
-                      return {
-                        ...msg,
-                        content: [{ type: "text", text: msg.content }, ...pdfs.map((p) => makeProviderPdfBlock(api, p))],
-                      };
-                    }
-                    if (!Array.isArray(msg.content)) return msg;
-
-                    let msgChanged = false;
-                    const extraUserDocs = [];
-                    const nextContent = msg.content.map((block) => {
-                      if (!block || typeof block !== "object") return block;
-                      if (block.type === "text" && typeof block.text === "string") {
-                        for (const pdf of collectPdfsFromText(block.text, cwd, { mentions: true, markers: false, tracker: attachments })) {
-                          extraUserDocs.push(pdf);
-                        }
-                        return block;
-                      }
-                      if (block.type === "tool_result") {
-                        const expectedAbs = block.tool_use_id ? readPdfCalls.get(block.tool_use_id) : null;
-                        if (!expectedAbs) return block;
-                        const text =
-                          typeof block.content === "string"
-                            ? block.content
-                            : Array.isArray(block.content)
-                              ? block.content
-                                  .filter((c) => c?.type === "text" && typeof c.text === "string")
-                                  .map((c) => c.text)
-                                  .join("\n")
-                              : "";
-                        const markedAbs = extractTrustedReadMarkerPath(text, expectedAbs, cwd);
-                        const pdf = markedAbs ? loadPdfForAttachment(markedAbs, cwd, attachments) : null;
-                        if (!pdf) return block;
-                        const base =
-                          typeof block.content === "string"
-                            ? [{ type: "text", text: block.content }]
-                            : Array.isArray(block.content)
-                              ? [...block.content]
-                              : [];
-                        if (attachments.tryAttach(pdf, base, api)) {
-                          base.push(makeProviderPdfBlock(api, pdf));
-                          msgChanged = true;
-                          return { ...block, content: base };
-                        }
-                      }
-                      return block;
-                    });
-
-                    if (extraUserDocs.length) {
-                      for (const pdf of extraUserDocs) {
-                        if (!attachments.tryAttach(pdf, nextContent, api)) continue;
-                        nextContent.push(makeProviderPdfBlock(api, pdf));
-                        msgChanged = true;
-                      }
-                    }
-                    if (!msgChanged) return msg;
-                    changed = true;
-                    return { ...msg, content: nextContent };
-                  });
-                  return changed ? { ...payload, messages: nextMessages } : undefined;
+                  return attachAnthropicMessages(payload, api, cwd, attachments);
                 }
-
-                // 3. Google Generative AI / Vertex
                 if ((api === "google-generative-ai" || api === "google-vertex") && Array.isArray(payload.contents)) {
-                  const readPdfCallsById = new Map();
-                  const readPdfPaths = new Set();
-                  for (const turn of payload.contents) {
-                    if (!turn || turn.role !== "model" || !Array.isArray(turn.parts)) continue;
-                    for (const part of turn.parts) {
-                      const fc = part?.functionCall;
-                      if (fc?.name === "read") {
-                        const expected = resolveReadPdfPaths(fc.args, cwd);
-                        if (expected) {
-                          for (const p of expected) readPdfPaths.add(p);
-                          if (fc.id) readPdfCallsById.set(fc.id, expected);
-                        }
-                      }
-                    }
-                  }
-
-                  let changed = false;
-                  const nextContents = payload.contents.map((turn) => {
-                    if (!turn || !Array.isArray(turn.parts)) return turn;
-                    const pdfs = [];
-                    const seen = new Set();
-                    for (const part of turn.parts) {
-                      if (turn.role === "user" && typeof part?.text === "string") {
-                        for (const pdf of collectPdfsFromText(part.text, cwd, { mentions: true, markers: false, tracker: attachments })) {
-                          if (!seen.has(pdf.absPath)) {
-                            seen.add(pdf.absPath);
-                            pdfs.push(pdf);
-                          }
-                        }
-                      } else if (part?.functionResponse?.name === "read" && part.functionResponse.response) {
-                        const fr = part.functionResponse;
-                        const expectedById = fr.id ? readPdfCallsById.get(fr.id) : null;
-                        for (const str of collectResponseStrings(fr.response)) {
-                          const m = TRUSTED_READ_MARKER_RE.exec(str);
-                          if (!m) continue;
-                          const markedAbs = resolveCandidatePath(m[1], cwd);
-                          if (!markedAbs) continue;
-                          if (expectedById ? !expectedById.has(markedAbs) : !readPdfPaths.has(markedAbs)) continue;
-                          const pdf = loadPdfForAttachment(markedAbs, cwd, attachments);
-                          if (pdf && !seen.has(pdf.absPath)) {
-                            seen.add(pdf.absPath);
-                            pdfs.push(pdf);
-                          }
-                        }
-                      }
-                    }
-                    const toAdd = pdfs.filter((pdf) => attachments.tryAttach(pdf, turn.parts, api));
-                    if (!toAdd.length) return turn;
-                    changed = true;
-                    return { ...turn, parts: [...turn.parts, ...toAdd.map((p) => makeProviderPdfBlock(api, p))] };
-                  });
-                  return changed ? { ...payload, contents: nextContents } : undefined;
+                  return attachGoogleContents(payload, api, cwd, attachments);
                 }
-
-                // 4. OpenAI Chat Completions
                 if (api === "openai-completions" && Array.isArray(payload.messages)) {
-                  const readPdfCalls = new Map();
-                  for (const msg of payload.messages) {
-                    if (msg?.role !== "assistant" || !Array.isArray(msg.tool_calls)) continue;
-                    for (const tc of msg.tool_calls) {
-                      if (tc?.function?.name === "read" && tc.id) {
-                        const expected = resolveReadPdfPaths(tc.function.arguments, cwd);
-                        if (expected) readPdfCalls.set(tc.id, expected);
-                      }
-                    }
-                  }
-
-                  let changed = false;
-                  const nextMessages = [];
-                  const pendingToolPdfs = [];
-                  const flushToolPdfs = () => {
-                    if (!pendingToolPdfs.length) return;
-                    nextMessages.push(...pendingToolPdfs);
-                    pendingToolPdfs.length = 0;
-                  };
-                  for (const msg of payload.messages) {
-                    if (!msg || typeof msg !== "object") {
-                      flushToolPdfs();
-                      nextMessages.push(msg);
-                      continue;
-                    }
-                    if (msg.role === "tool") {
-                      nextMessages.push(msg);
-                      if (typeof msg.content === "string") {
-                        const expectedAbs = msg.tool_call_id ? readPdfCalls.get(msg.tool_call_id) : null;
-                        if (expectedAbs) {
-                          const markedAbs = extractTrustedReadMarkerPath(msg.content, expectedAbs, cwd);
-                          const pdf = markedAbs ? loadPdfForAttachment(markedAbs, cwd, attachments) : null;
-                          if (pdf && attachments.tryAttach(pdf, null, api)) {
-                            changed = true;
-                            pendingToolPdfs.push({
-                              role: "user",
-                              content: [
-                                { type: "text", text: `Attached PDF from read tool: ${pdf.filename}` },
-                                makeProviderPdfBlock(api, pdf),
-                              ],
-                            });
-                          }
-                        }
-                      }
-                      continue;
-                    }
-                    flushToolPdfs();
-                    if (msg.role === "user") {
-                      const text =
-                        typeof msg.content === "string"
-                          ? msg.content
-                          : Array.isArray(msg.content)
-                            ? msg.content
-                                .filter((c) => c?.type === "text" && typeof c.text === "string")
-                                .map((c) => c.text)
-                                .join("\n")
-                            : "";
-                      const pdfs = collectPdfsFromText(text, cwd, { mentions: true, markers: false, tracker: attachments });
-                      if (!pdfs.length) {
-                        nextMessages.push(msg);
-                        continue;
-                      }
-                      const base =
-                        typeof msg.content === "string"
-                          ? [{ type: "text", text: msg.content }]
-                          : Array.isArray(msg.content)
-                            ? [...msg.content]
-                            : [];
-                      let msgChanged = false;
-                      for (const pdf of pdfs) {
-                        if (!attachments.tryAttach(pdf, base, api)) continue;
-                        base.push(makeProviderPdfBlock(api, pdf));
-                        msgChanged = true;
-                      }
-                      if (msgChanged) {
-                        changed = true;
-                        nextMessages.push({ ...msg, content: base });
-                      } else {
-                        nextMessages.push(msg);
-                      }
-                      continue;
-                    }
-                    nextMessages.push(msg);
-                  }
-                  flushToolPdfs();
-                  return changed ? { ...payload, messages: nextMessages } : undefined;
+                  return attachOpenAiCompletions(payload, api, cwd, attachments);
                 }
-
                 return undefined;
               }
 
@@ -2513,6 +2483,19 @@ capabilities:
                 return false;
               }
 
+              function formatReadToolResult(pdf, extra = {}) {
+                const sizeKb = Math.max(1, Math.round(pdf.size / 1024));
+                return {
+                  ...extra,
+                  content: [
+                    {
+                      type: "text",
+                      text: `[native-pdf: ${pdf.absPath}]\nPDF "${pdf.filename}" (${sizeKb} KB) is attached natively to your model input. Inspect its pages, text, tables, and visuals directly without running Python or shell PDF parsers.`,
+                    },
+                  ],
+                };
+              }
+
               export default function nativePdfExtension(pi) {
                 pi.on("before_agent_start", (event, ctx) => {
                   syncNativePdfSection(event.systemPromptOptions, ctx.model);
@@ -2523,7 +2506,7 @@ capabilities:
                   if (event.toolName !== "read") return undefined;
                   if (!supportsNativePdf(ctx.model)) return undefined;
                   const rawPath = event.input?.path;
-                  if (typeof rawPath !== "string" || !rawPath.toLowerCase().endsWith(".pdf")) return undefined;
+                  if (!isPdfPath(rawPath)) return undefined;
 
                   if (event.isError) {
                     // Only recover ENOENT for staged PDFs that were intentionally diverted out of cwd.
@@ -2534,30 +2517,11 @@ capabilities:
                     if (!stagedPath) return undefined;
                     const bucketDir = path.join(stageRoot, getCwdStageBucket(ctx.cwd || process.cwd()));
                     const pdf = loadPdfFromExactPath(stagedPath, getMaxPdfBytes(), bucketDir);
-                    if (!pdf) return undefined;
-                    const sizeKb = Math.max(1, Math.round(pdf.size / 1024));
-                    return {
-                      isError: false,
-                      content: [
-                        {
-                          type: "text",
-                          text: `[native-pdf: ${pdf.absPath}]\nPDF "${pdf.filename}" (${sizeKb} KB) is attached natively to your model input. Inspect its pages, text, tables, and visuals directly without running Python or shell PDF parsers.`,
-                        },
-                      ],
-                    };
+                    return pdf ? formatReadToolResult(pdf, { isError: false }) : undefined;
                   }
 
                   const pdf = loadPdfFile(rawPath, ctx.cwd);
-                  if (!pdf) return undefined;
-                  const sizeKb = Math.max(1, Math.round(pdf.size / 1024));
-                  return {
-                    content: [
-                      {
-                        type: "text",
-                        text: `[native-pdf: ${pdf.absPath}]\nPDF "${pdf.filename}" (${sizeKb} KB) is attached natively to your model input. Inspect its pages, text, tables, and visuals directly without running Python or shell PDF parsers.`,
-                      },
-                    ],
-                  };
+                  return pdf ? formatReadToolResult(pdf) : undefined;
                 });
 
                 pi.on("before_provider_request", (event, ctx) => {

@@ -91,24 +91,35 @@ function replaceGuidanceInText(text, rendered) {
   return null;
 }
 
+function resolveGuidanceTemplate(text, { kitPath = DEFAULT_KIT_PATH, fallbackToBundled = true } = {}) {
+  const sbxMatch = SBX_GUIDANCE_RE.exec(text);
+  if (sbxMatch) {
+    return extractMyPiGuidance(sbxMatch[0]) || (fallbackToBundled ? loadBundledGuidance(kitPath) : null);
+  }
+  if (MY_PI_GUIDANCE_RE.test(text)) {
+    return extractMyPiGuidance(text) || (fallbackToBundled ? loadBundledGuidance(kitPath) : null);
+  }
+  if (SANDBOX_ENV_SECTION_RE.test(text)) {
+    return fallbackToBundled ? loadBundledGuidance(kitPath) : null;
+  }
+  return null;
+}
+
 export function syncAgentsFile({
   agentsPath = DEFAULT_AGENTS_PATH,
   kitPath = DEFAULT_KIT_PATH,
   sandboxName = process.env.SANDBOX_NAME,
+  guidance = null,
 } = {}) {
   if (!fs.existsSync(agentsPath)) return false;
   const cur = fs.readFileSync(agentsPath, "utf8");
-  const sbxMatch = SBX_GUIDANCE_RE.exec(cur);
-  let template = null;
-  if (sbxMatch) {
-    template = extractMyPiGuidance(sbxMatch[0]) || loadBundledGuidance(kitPath);
-  } else if (MY_PI_GUIDANCE_RE.test(cur)) {
-    template = extractMyPiGuidance(cur) || loadBundledGuidance(kitPath);
-  } else if (SANDBOX_ENV_SECTION_RE.test(cur)) {
-    template = loadBundledGuidance(kitPath);
-  } else {
-    return false;
-  }
+  const hasGuidanceTarget =
+    SBX_GUIDANCE_RE.test(cur) || MY_PI_GUIDANCE_RE.test(cur) || SANDBOX_ENV_SECTION_RE.test(cur);
+  if (!hasGuidanceTarget) return false;
+  const template =
+    typeof guidance === "string" && guidance.trim()
+      ? guidance
+      : resolveGuidanceTemplate(cur, { kitPath, fallbackToBundled: true });
   if (!template) return false;
   const rendered = renderGuidance(template, sandboxName);
   const next = replaceGuidanceInText(cur, rendered);
@@ -144,20 +155,15 @@ export function replaceSandboxGuidance(
 ) {
   if (!file || typeof file.content !== "string") return file;
   let content = file.content;
-  const sbxMatch = SBX_GUIDANCE_RE.exec(content);
-  if (sbxMatch) {
-    const template = extractMyPiGuidance(sbxMatch[0]) || loadBundledGuidance(kitPath);
+  const hasMarkers = SBX_GUIDANCE_RE.test(content) || MY_PI_GUIDANCE_RE.test(content);
+  if (hasMarkers) {
+    const template = resolveGuidanceTemplate(content, {
+      kitPath,
+      fallbackToBundled: SBX_GUIDANCE_RE.test(content),
+    });
     if (!template) return file;
-    const rendered = renderGuidance(template, sandboxName);
-    const next = replaceGuidanceInText(content, rendered);
+    const next = replaceGuidanceInText(content, renderGuidance(template, sandboxName));
     if (next !== null) content = next;
-  } else if (MY_PI_GUIDANCE_RE.test(content)) {
-    const template = extractMyPiGuidance(content);
-    if (template) {
-      const rendered = renderGuidance(template, sandboxName);
-      const next = replaceGuidanceInText(content, rendered);
-      if (next !== null) content = next;
-    }
   } else if (SANDBOX_ENV_SECTION_RE.test(content)) {
     content = content
       .replace(SANDBOX_ENV_SECTION_RE, (section) => renderGuidance(section, sandboxName))

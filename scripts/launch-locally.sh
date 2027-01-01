@@ -345,7 +345,7 @@ ensure_policy() {
 }
 
 extract_set_yaml_heredoc() {
-  local marker="$1" file="$REPO_DIR/set.yaml"
+  local marker="$1" file="$REPO_ROOT/set.yaml"
   [ -f "$file" ] || return 1
   awk -v marker="$marker" '
     { sub(/\r$/, "") }
@@ -370,7 +370,7 @@ extract_set_yaml_heredoc() {
 }
 
 extract_set_yaml_guidance() {
-  local file="$REPO_DIR/set.yaml"
+  local file="$REPO_ROOT/set.yaml"
   [ -f "$file" ] || return 1
   awk '
     { sub(/\r$/, "") }
@@ -412,7 +412,7 @@ sync_sandbox_prompt() {
   system_md="$(extract_set_yaml_heredoc SYSTEM_MD_EOF 2>/dev/null || true)"
   guidance="$(extract_set_yaml_guidance 2>/dev/null || true)"
   if [ -z "$system_md" ] && [ -z "$guidance" ]; then
-    warn "Could not find Pi prompt templates in $REPO_DIR/set.yaml; skipping prompt sync"
+    warn "Could not find Pi prompt templates in $REPO_ROOT/set.yaml; skipping prompt sync"
     return
   fi
   payload="$(printf '{"systemMd":"%s","guidance":"%s","sandbox":"%s"}' \
@@ -420,14 +420,15 @@ sync_sandbox_prompt() {
     "$(printf '%s' "$guidance" | base64 | tr -d '\r\n')" \
     "$(printf '%s' "$SANDBOX" | base64 | tr -d '\r\n')")"
   node_body="$(cat <<'NODE'
-const fs = require("fs");
-const os = require("os");
-const path = require("path");
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
 const decodeText = (value) => Buffer.from(String(value || ""), "base64").toString("utf8");
 const systemMd = decodeText(cfg.systemMd).trim();
-const guidanceRaw = decodeText(cfg.guidance).trim();
-const sandboxName = decodeText(cfg.sandbox).trim();
-const guidance = guidanceRaw.replace(/\$\{SANDBOX_NAME\}|\$SANDBOX_NAME\b/g, sandboxName || "my-pi");
+const guidance = decodeText(cfg.guidance).trim();
+const sandboxName = decodeText(cfg.sandbox).trim() || "my-pi";
 const agentDir = path.join(os.homedir(), ".pi", "agent");
 fs.mkdirSync(agentDir, { recursive: true });
 const changes = [];
@@ -443,38 +444,22 @@ if (systemMd) {
   }
 }
 
-if (guidance) {
-  const agentsPath = path.join(agentDir, "AGENTS.md");
-  if (fs.existsSync(agentsPath)) {
-    const cur = fs.readFileSync(agentsPath, "utf8");
-    const sbxRe = /<!--\s*sbx:guidance start\s*-->[\s\S]*?<!--\s*sbx:guidance end\s*-->/i;
-    const myPiRe = /^([ \t]*)<!--\s*my-pi:guidance start\s*-->[ \t]*\r?\n([\s\S]*?)\r?\n\1<!--\s*my-pi:guidance end\s*-->[ \t]*$/im;
-    const sectionRe = /^## Sandbox Environment[ \t]*\r?\n[\s\S]*?(?=(?:\r?\n){2,}#{1,2}[ \t]+\S|\r?\n#{1,2}[ \t]+\S|\s*(?![\s\S]))/m;
-    let next = null;
-    if (sbxRe.test(cur)) {
-      const withoutSbx = cur.replace(sbxRe, "");
-      next = sectionRe.test(withoutSbx)
-        ? withoutSbx.replace(sectionRe, () => guidance)
-        : cur.replace(sbxRe, () => guidance);
-    } else if (myPiRe.test(cur)) {
-      next = cur.replace(myPiRe, () => guidance);
-    } else if (sectionRe.test(cur)) {
-      next = cur.replace(sectionRe, () => guidance);
-    }
-    if (next !== null) {
-      const finalText = next.replace(/\n{3,}/g, "\n\n").trim() + "\n";
-      if (finalText !== cur) {
-        fs.writeFileSync(agentsPath, finalText, "utf8");
-        changes.push("AGENTS.md");
-      }
-    }
+const extPath = path.join(agentDir, "extensions", "sandbox-prompt.js");
+if (guidance && fs.existsSync(extPath)) {
+  const { syncAgentsFile } = await import(pathToFileURL(extPath).href);
+  if (syncAgentsFile({
+    agentsPath: path.join(agentDir, "AGENTS.md"),
+    sandboxName,
+    guidance,
+  })) {
+    changes.push("AGENTS.md");
   }
 }
 
 process.stdout.write(changes.join(",") + "\n");
 NODE
 )"
-  if synced="$({ printf 'const cfg = %s;\n' "$payload"; printf '%s\n' "$node_body"; } | sbx exec -i --no-progress "$SANDBOX" bash -lc node 2>/dev/null)"; then
+  if synced="$({ printf 'const cfg = %s;\n' "$payload"; printf '%s\n' "$node_body"; } | sbx exec -i --no-progress "$SANDBOX" bash -lc 'node --input-type=module' 2>/dev/null)"; then
     synced="$(printf '%s' "$synced" | tr -d '\r\n')"
     if [ -n "$synced" ]; then
       log "Synced Pi prompt files in sandbox '$SANDBOX': $synced"

@@ -9,9 +9,11 @@ import {
   createPdfProxyServer,
   decodeApiFilesPath,
   findStagedPdfForVirtualPath,
+  getCwdStageDir,
   sanitizeRelativeUploadPath,
   stagePdfBuffer,
 } from "../pi-web-pdf-proxy.mjs";
+import { getCwdStageBucket } from "../pi-extensions/native-pdf.js";
 
 function tempDir(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-web-pdf-proxy-test-"));
@@ -243,4 +245,14 @@ test("proxy upload interception stages PDFs and serves meta/read fallbacks after
   const readRes = await fetch(`${base}/api/files/${encodeURIComponent(virtualPath)}?type=read`);
   assert.equal(readRes.status, 200);
   assert.equal(Buffer.from(await readRes.arrayBuffer()).toString("utf8"), "%PDF-1.4 chat payload");
+});
+
+test("pi-web-pdf-proxy and native-pdf agree on stage bucket layout", (t) => {
+  const root = tempDir(t);
+  const workspace = path.join(root, "workspace");
+  const stageRoot = path.join(root, "stage");
+  assert.equal(
+    getCwdStageDir(workspace, stageRoot),
+    path.join(stageRoot, getCwdStageBucket(workspace))
+  );
 });

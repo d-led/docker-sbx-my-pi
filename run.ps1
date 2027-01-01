@@ -527,6 +527,60 @@ function Resolve-SandboxPiWebBin([string]$SandboxName) {
     return "/home/agent/.pi-web-voice-pi-web/node_modules/.bin/pi-web"
 }
 
+function Invoke-SandboxNodeScript {
+    param(
+        [Parameter(Mandatory = $true)][string]$SandboxName,
+        [Parameter(Mandatory = $true)][string]$Script,
+        [switch]$Module
+    )
+    $sbxExe = (Get-Command sbx).Source
+    $nodeArgs = if ($Module) { @("exec", "-i", "--no-progress", $SandboxName, "bash", "-lc", "node --input-type=module") } else { @("exec", "-i", "--no-progress", $SandboxName, "bash", "-lc", "node") }
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $sbxExe
+    $psi.Arguments = (($nodeArgs | ForEach-Object { Format-Win32Arg $_ }) -join " ")
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    try {
+        $scriptBytes = [System.Text.Encoding]::UTF8.GetBytes($Script)
+        $proc.StandardInput.BaseStream.Write($scriptBytes, 0, $scriptBytes.Length)
+        $proc.StandardInput.BaseStream.Flush()
+        $proc.StandardInput.BaseStream.Close()
+        $errTask = $proc.StandardError.ReadToEndAsync()
+        $out = $proc.StandardOutput.ReadToEnd()
+        $err = $errTask.GetAwaiter().GetResult()
+        $proc.WaitForExit()
+        return [pscustomobject]@{
+            ExitCode = $proc.ExitCode
+            StdOut   = $out
+            StdErr   = $err
+        }
+    } finally {
+        $proc.Dispose()
+    }
+}
+
+function Find-ChromeCdpPidForProfile([int]$Port, [string]$ExpectedBrowserDir) {
+    $cdpPids = @(Get-ListeningPidsForPort -Port $Port)
+    try {
+        foreach ($cdpPid in $cdpPids) {
+            $cProc = Get-CimInstance Win32_Process -Filter "ProcessId = $cdpPid" -ErrorAction SilentlyContinue
+            if ($cProc -and $cProc.Name -ieq "chrome.exe") {
+                $discoveredDir = Get-ChromeUserDataDirFromCmdLine ([string]$cProc.CommandLine)
+                if ($discoveredDir) {
+                    try { $normDiscovered = [System.IO.Path]::GetFullPath($discoveredDir).TrimEnd('\', '/') } catch { $normDiscovered = $discoveredDir.TrimEnd('\', '/') }
+                    if ([string]::Equals($normDiscovered, $ExpectedBrowserDir, [System.StringComparison]::OrdinalIgnoreCase)) {
+                        return [int]$cdpPid
+                    }
+                }
+            }
+        }
+    } catch {}
+    return 0
+}
+
 function Ensure-SandboxHostBrowserMcp(
     [string]$SandboxName,
     [int]$CdpPort,
@@ -602,31 +656,11 @@ if (!isCurrent) {
 }
 process.stdout.write(changed ? "migrated\n" : "ok\n");
 "@ -replace "`r`n", "`n"
-    $sbxExe = (Get-Command sbx).Source
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = $sbxExe
-    $psi.Arguments = ((@("exec", "-i", "--no-progress", $SandboxName, "bash", "-lc", "node") | ForEach-Object { Format-Win32Arg $_ }) -join " ")
-    $psi.UseShellExecute = $false
-    $psi.RedirectStandardInput = $true
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $true
-    $proc = [System.Diagnostics.Process]::Start($psi)
-    try {
-        $scriptBytes = [System.Text.Encoding]::UTF8.GetBytes($nodeScript)
-        $proc.StandardInput.BaseStream.Write($scriptBytes, 0, $scriptBytes.Length)
-        $proc.StandardInput.BaseStream.Flush()
-        $proc.StandardInput.BaseStream.Close()
-        $errTask = $proc.StandardError.ReadToEndAsync()
-        $out = $proc.StandardOutput.ReadToEnd()
-        $err = $errTask.GetAwaiter().GetResult()
-        $proc.WaitForExit()
-        if ($proc.ExitCode -ne 0) {
-            Write-Warning "Could not migrate sandbox '$SandboxName' to stdio host-browser CDP MCP (exit $($proc.ExitCode)): $($err.Trim())"
-        } elseif ($out.Trim() -eq "migrated") {
-            Write-Host "Migrated existing sandbox '$SandboxName' to in-sandbox stdio host-browser CDP MCP (port $CdpPort)."
-        }
-    } finally {
-        $proc.Dispose()
+    $res = Invoke-SandboxNodeScript -SandboxName $SandboxName -Script $nodeScript
+    if ($res.ExitCode -ne 0) {
+        Write-Warning "Could not migrate sandbox '$SandboxName' to stdio host-browser CDP MCP (exit $($res.ExitCode)): $($res.StdErr.Trim())"
+    } elseif ($res.StdOut.Trim() -eq "migrated") {
+        Write-Host "Migrated existing sandbox '$SandboxName' to in-sandbox stdio host-browser CDP MCP (port $CdpPort)."
     }
 }
 
@@ -754,14 +788,17 @@ function Ensure-SandboxSystemPrompt(
     $promptCfg = Get-SandboxPromptConfig -SandboxName $SandboxName -BaseDir $BaseDir
     if (-not $promptCfg.SystemMd -and -not $promptCfg.Guidance) { return }
     $payload = [ordered]@{
-        systemMd = $promptCfg.SystemMd
-        guidance = $promptCfg.Guidance
+        systemMd    = $promptCfg.SystemMd
+        guidance    = $promptCfg.Guidance
+        sandboxName = $SandboxName
     } | ConvertTo-Json -Compress
     $payloadB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($payload))
     $nodeScript = @"
-const fs = require("fs");
-const path = require("path");
-const os = require("os");
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
 const agentDir = path.join(os.homedir(), ".pi", "agent");
 fs.mkdirSync(agentDir, { recursive: true });
 const cfg = JSON.parse(Buffer.from("$payloadB64", "base64").toString("utf8"));
@@ -779,62 +816,26 @@ if (cfg.systemMd) {
   }
 }
 
-// Replace Docker Sandbox's auto-injected sbx:guidance block (or update the existing
-// "## Sandbox Environment" section) in ~/.pi/agent/AGENTS.md without HTML comment markers,
-// preserving any user text outside it.
-const agentsPath = path.join(agentDir, "AGENTS.md");
-const sbxRe = /<!--\s*sbx:guidance start\s*-->[\s\S]*?<!--\s*sbx:guidance end\s*-->/i;
-const myPiRe = /^([ \t]*)<!--\s*my-pi:guidance start\s*-->[ \t]*\r?\n([\s\S]*?)\r?\n\1<!--\s*my-pi:guidance end\s*-->[ \t]*$/im;
-const sectionRe = /^## Sandbox Environment[ \t]*\r?\n[\s\S]*?(?=(?:\r?\n){2,}#{1,2}[ \t]+\S|\r?\n#{1,2}[ \t]+\S|\s*(?![\s\S]))/m;
-if (cfg.guidance && fs.existsSync(agentsPath)) {
-  const cur = fs.readFileSync(agentsPath, "utf8");
-  let next = null;
-  if (sbxRe.test(cur)) {
-    const withoutSbx = cur.replace(sbxRe, "");
-    next = sectionRe.test(withoutSbx)
-      ? withoutSbx.replace(sectionRe, () => cfg.guidance)
-      : cur.replace(sbxRe, () => cfg.guidance);
-  } else if (myPiRe.test(cur)) {
-    next = cur.replace(myPiRe, () => cfg.guidance);
-  } else if (sectionRe.test(cur)) {
-    next = cur.replace(sectionRe, () => cfg.guidance);
-  }
-  if (next !== null) {
-    const finalText = next.replace(/\n{3,}/g, "\n\n").trim() + "\n";
-    if (finalText !== cur) {
-      fs.writeFileSync(agentsPath, finalText, "utf8");
-      changes.push("AGENTS.md");
-    }
+// Delegate AGENTS.md guidance replacement to sandbox-prompt.js (single source of truth).
+const extPath = path.join(agentDir, "extensions", "sandbox-prompt.js");
+if (cfg.guidance && fs.existsSync(extPath)) {
+  const { syncAgentsFile } = await import(pathToFileURL(extPath).href);
+  if (syncAgentsFile({
+    agentsPath: path.join(agentDir, "AGENTS.md"),
+    sandboxName: cfg.sandboxName,
+    guidance: cfg.guidance,
+  })) {
+    changes.push("AGENTS.md");
   }
 }
 
 process.stdout.write(changes.join(",") + "\n");
 "@ -replace "`r`n", "`n"
-    $sbxExe = (Get-Command sbx).Source
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = $sbxExe
-    $psi.Arguments = ((@("exec", "-i", "--no-progress", $SandboxName, "bash", "-lc", "node") | ForEach-Object { Format-Win32Arg $_ }) -join " ")
-    $psi.UseShellExecute = $false
-    $psi.RedirectStandardInput = $true
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $true
-    $proc = [System.Diagnostics.Process]::Start($psi)
-    try {
-        $scriptBytes = [System.Text.Encoding]::UTF8.GetBytes($nodeScript)
-        $proc.StandardInput.BaseStream.Write($scriptBytes, 0, $scriptBytes.Length)
-        $proc.StandardInput.BaseStream.Flush()
-        $proc.StandardInput.BaseStream.Close()
-        $errTask = $proc.StandardError.ReadToEndAsync()
-        $out = $proc.StandardOutput.ReadToEnd()
-        $err = $errTask.GetAwaiter().GetResult()
-        $proc.WaitForExit()
-        if ($proc.ExitCode -ne 0) {
-            Write-Warning "Could not sync Pi system prompt files to sandbox '$SandboxName' (exit $($proc.ExitCode)): $($err.Trim())"
-        } elseif ($out.Trim()) {
-            Write-Host "Updated Pi system prompt files in sandbox '$SandboxName': $($out.Trim())."
-        }
-    } finally {
-        $proc.Dispose()
+    $res = Invoke-SandboxNodeScript -SandboxName $SandboxName -Script $nodeScript -Module
+    if ($res.ExitCode -ne 0) {
+        Write-Warning "Could not sync Pi system prompt files to sandbox '$SandboxName' (exit $($res.ExitCode)): $($res.StdErr.Trim())"
+    } elseif ($res.StdOut.Trim()) {
+        Write-Host "Updated Pi system prompt files in sandbox '$SandboxName': $($res.StdOut.Trim())."
     }
 }
 
@@ -865,33 +866,13 @@ if (!existing || !existing.equals(desired)) {
   process.stdout.write("ok\n");
 }
 "@ -replace "`r`n", "`n"
-    $sbxExe = (Get-Command sbx).Source
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = $sbxExe
-    $psi.Arguments = ((@("exec", "-i", "--no-progress", $SandboxName, "bash", "-lc", "node") | ForEach-Object { Format-Win32Arg $_ }) -join " ")
-    $psi.UseShellExecute = $false
-    $psi.RedirectStandardInput = $true
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $true
-    $proc = [System.Diagnostics.Process]::Start($psi)
-    try {
-        $scriptBytes = [System.Text.Encoding]::UTF8.GetBytes($nodeScript)
-        $proc.StandardInput.BaseStream.Write($scriptBytes, 0, $scriptBytes.Length)
-        $proc.StandardInput.BaseStream.Flush()
-        $proc.StandardInput.BaseStream.Close()
-        $errTask = $proc.StandardError.ReadToEndAsync()
-        $out = $proc.StandardOutput.ReadToEnd()
-        $err = $errTask.GetAwaiter().GetResult()
-        $proc.WaitForExit()
-        if ($proc.ExitCode -ne 0) {
-            Write-Warning "Could not sync pi-web-pdf-proxy.mjs to sandbox '$SandboxName' (exit $($proc.ExitCode)): $($err.Trim())"
-            return $false
-        } elseif ($out.Trim() -eq "updated") {
-            Write-Host "Updated pi-web-pdf-proxy.mjs in sandbox '$SandboxName'."
-            return $true
-        }
-    } finally {
-        $proc.Dispose()
+    $res = Invoke-SandboxNodeScript -SandboxName $SandboxName -Script $nodeScript
+    if ($res.ExitCode -ne 0) {
+        Write-Warning "Could not sync pi-web-pdf-proxy.mjs to sandbox '$SandboxName' (exit $($res.ExitCode)): $($res.StdErr.Trim())"
+        return $false
+    } elseif ($res.StdOut.Trim() -eq "updated") {
+        Write-Host "Updated pi-web-pdf-proxy.mjs in sandbox '$SandboxName'."
+        return $true
     }
     return $false
 }
@@ -950,31 +931,11 @@ for (const item of items) {
 }
 process.stdout.write(updated.join(",") + "\n");
 "@ -replace "`r`n", "`n"
-    $sbxExe = (Get-Command sbx).Source
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = $sbxExe
-    $psi.Arguments = ((@("exec", "-i", "--no-progress", $SandboxName, "bash", "-lc", "node") | ForEach-Object { Format-Win32Arg $_ }) -join " ")
-    $psi.UseShellExecute = $false
-    $psi.RedirectStandardInput = $true
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $true
-    $proc = [System.Diagnostics.Process]::Start($psi)
-    try {
-        $scriptBytes = [System.Text.Encoding]::UTF8.GetBytes($nodeScript)
-        $proc.StandardInput.BaseStream.Write($scriptBytes, 0, $scriptBytes.Length)
-        $proc.StandardInput.BaseStream.Flush()
-        $proc.StandardInput.BaseStream.Close()
-        $errTask = $proc.StandardError.ReadToEndAsync()
-        $out = $proc.StandardOutput.ReadToEnd()
-        $err = $errTask.GetAwaiter().GetResult()
-        $proc.WaitForExit()
-        if ($proc.ExitCode -ne 0) {
-            Write-Warning "Could not sync Pi extensions to sandbox '$SandboxName' (exit $($proc.ExitCode)): $($err.Trim())"
-        } elseif ($out.Trim()) {
-            Write-Host "Synced Pi extensions to sandbox '$SandboxName': $($out.Trim())."
-        }
-    } finally {
-        $proc.Dispose()
+    $res = Invoke-SandboxNodeScript -SandboxName $SandboxName -Script $nodeScript
+    if ($res.ExitCode -ne 0) {
+        Write-Warning "Could not sync Pi extensions to sandbox '$SandboxName' (exit $($res.ExitCode)): $($res.StdErr.Trim())"
+    } elseif ($res.StdOut.Trim()) {
+        Write-Host "Synced Pi extensions to sandbox '$SandboxName': $($res.StdOut.Trim())."
     }
 }
 
@@ -1165,33 +1126,9 @@ function Stop-ProcessTree([int]$ProcId, [switch]$Force) {
     } catch {}
 }
 
-function Get-ListeningPidsForPort([int]$Port) {
-    if ($Port -le 0) { return @() }
-    try {
-        $conns = @(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction Stop)
-        $pids = @($conns | ForEach-Object { [int]$_.OwningProcess } | Where-Object { $_ -gt 0 } | Select-Object -Unique)
-        if ($pids.Count -gt 0) { return $pids }
-    } catch {}
-    $found = New-Object System.Collections.Generic.List[int]
-    try {
-        $lines = & netstat.exe -ano -p TCP 2>$null
-        foreach ($line in $lines) {
-            if ($line -match "^\s*TCP\s+\S+:$Port\s+\S+\s+LISTENING\s+(\d+)\s*$") {
-                $procId = [int]$matches[1]
-                if ($procId -gt 0 -and -not $found.Contains($procId)) {
-                    $null = $found.Add($procId)
-                }
-            }
-        }
-    } catch {}
-    return @($found)
-}
-
 function Stop-ManagedChromeProcesses {
     param(
-        [string[]]$BrowserDataDirs = @(),
-        [int]$BrowserPort = 0,
-        [int]$BrowserPid = 0
+        [string[]]$BrowserDataDirs = @()
     )
     $targetDirs = @(
         $BrowserDataDirs |
@@ -1375,8 +1312,6 @@ try {
     $sandboxName = [string]$state.sandbox
     $piWebPort = [int]$state.piWebPort
     $piWebHostPort = if ($state.piWebHostPort) { [int]$state.piWebHostPort } else { 0 }
-    $browserPort = if ($state.browserPort) { [int]$state.browserPort } else { 0 }
-    $browserPid = if ($state.browserPid) { [int]$state.browserPid } else { 0 }
     $browserDataDirs = @()
     if ($state.browserDataDir) { $browserDataDirs += [string]$state.browserDataDir }
     if ($state.browserDataDirs) {
@@ -1418,8 +1353,8 @@ try {
         }
     }
 
-    # 3. Close managed Chrome browser (by PID, CDP port, and user-data-dir).
-    Stop-ManagedChromeProcesses -BrowserDataDirs $browserDataDirs -BrowserPort $browserPort -BrowserPid $browserPid
+    # 3. Close managed Chrome browser by user-data-dir.
+    Stop-ManagedChromeProcesses -BrowserDataDirs $browserDataDirs
 
     # 4. Unpublish pi-web ports and stop the Docker Sandbox with retry verification.
     if ($sandboxName) {
@@ -1650,8 +1585,8 @@ foreach ($policyTarget in $policyTargets) {
 }
 
 Ensure-SandboxHostBrowserMcp -SandboxName $Sandbox -CdpPort $BrowserPort -JsWaitTimeoutSec $JsWaitTimeout -JsWaitQuietSec $JsWaitQuiet
-Ensure-SandboxSystemPrompt -SandboxName $Sandbox
 Ensure-SandboxPiExtensions -SandboxName $Sandbox
+Ensure-SandboxSystemPrompt -SandboxName $Sandbox
 $pdfProxyUpdated = Ensure-SandboxPiWebPdfProxy -SandboxName $Sandbox
 
 $dockerExe = (Get-Command docker).Source
@@ -1751,23 +1686,7 @@ try {
     # 1. Attach to existing host Chrome CDP (only if using our dedicated profile) or start vanilla host Chrome with CDP.
     $expectedBrowserDir = [System.IO.Path]::GetFullPath($browserDataDir).TrimEnd('\', '/')
     if (Test-CdpEndpoint -Port $BrowserPort) {
-        $cdpPids = @(Get-ListeningPidsForPort -Port $BrowserPort)
-        $matchedCdpPid = 0
-        try {
-            foreach ($cdpPid in $cdpPids) {
-                $cProc = Get-CimInstance Win32_Process -Filter "ProcessId = $cdpPid" -ErrorAction SilentlyContinue
-                if ($cProc -and $cProc.Name -ieq "chrome.exe") {
-                    $discoveredDir = Get-ChromeUserDataDirFromCmdLine ([string]$cProc.CommandLine)
-                    if ($discoveredDir) {
-                        try { $normDiscovered = [System.IO.Path]::GetFullPath($discoveredDir).TrimEnd('\', '/') } catch { $normDiscovered = $discoveredDir.TrimEnd('\', '/') }
-                        if ([string]::Equals($normDiscovered, $expectedBrowserDir, [System.StringComparison]::OrdinalIgnoreCase)) {
-                            $matchedCdpPid = [int]$cdpPid
-                            break
-                        }
-                    }
-                }
-            }
-        } catch {}
+        $matchedCdpPid = Find-ChromeCdpPidForProfile -Port $BrowserPort -ExpectedBrowserDir $expectedBrowserDir
         if ($matchedCdpPid -le 0) {
             throw "Port $BrowserPort already serves a CDP endpoint that does not belong to '$browserDataDir' (refusing to attach to or terminate another Chrome profile). Close it or pass -BrowserPort <other-port>."
         }
@@ -1803,22 +1722,10 @@ try {
         while (-not (Test-CdpEndpoint -Port $BrowserPort) -and (Get-Date) -lt $cdpDeadline) {
             Start-Sleep -Milliseconds 200
         }
-        $cdpPids = @(Get-ListeningPidsForPort -Port $BrowserPort)
-        foreach ($cdpPid in $cdpPids) {
-            try {
-                $cProc = Get-CimInstance Win32_Process -Filter "ProcessId = $cdpPid" -ErrorAction SilentlyContinue
-                if ($cProc -and $cProc.Name -ieq "chrome.exe") {
-                    $discoveredDir = Get-ChromeUserDataDirFromCmdLine ([string]$cProc.CommandLine)
-                    if ($discoveredDir) {
-                        try { $normDiscovered = [System.IO.Path]::GetFullPath($discoveredDir).TrimEnd('\', '/') } catch { $normDiscovered = $discoveredDir.TrimEnd('\', '/') }
-                        if ([string]::Equals($normDiscovered, $expectedBrowserDir, [System.StringComparison]::OrdinalIgnoreCase)) {
-                            $sessionState.browserPid = [int]$cdpPid
-                            Save-SessionState -StateFile $stateFile -State $sessionState
-                            break
-                        }
-                    }
-                }
-            } catch {}
+        $matchedCdpPid = Find-ChromeCdpPidForProfile -Port $BrowserPort -ExpectedBrowserDir $expectedBrowserDir
+        if ($matchedCdpPid -gt 0) {
+            $sessionState.browserPid = $matchedCdpPid
+            Save-SessionState -StateFile $stateFile -State $sessionState
         }
     }
 

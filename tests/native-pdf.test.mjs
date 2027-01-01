@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { attachPdfsToPayload, getCwdStageBucket } from "../pi-extensions/native-pdf.js";
+import { attachPdfsToPayload, getCwdStageBucket, syncNativePdfSection } from "../pi-extensions/native-pdf.js";
 
 function makePdf(text) {
   return Buffer.from(`%PDF-1.4\n% ${text}\n%%EOF\n`, "utf8");
@@ -188,4 +188,77 @@ test("OpenAI Chat Completions keeps parallel tool results before synthetic PDF u
     assert.equal(msg.content[1].type, "file");
     assert.match(msg.content[1].file.file_data, /^data:application\/pdf;base64,/);
   }
+});
+
+test("Anthropic Messages attaches mentioned and read-tool PDFs", (t) => {
+  const root = tempDir(t);
+  const p = path.join(root, "spec.pdf");
+  fs.writeFileSync(p, makePdf("spec"));
+  const payload = {
+    model: "claude-test",
+    messages: [
+      { role: "user", content: "Inspect @spec.pdf" },
+      {
+        role: "assistant",
+        content: [{ type: "tool_use", id: "t1", name: "read", input: { path: p } }],
+      },
+      {
+        role: "user",
+        content: [
+          {
+            type: "tool_result",
+            tool_use_id: "t1",
+            content: `[native-pdf: ${p}]\nPDF "spec.pdf" (1 KB) is attached natively to your model input.`,
+          },
+        ],
+      },
+    ],
+  };
+  const result = attachPdfsToPayload(payload, "anthropic-messages", root);
+  assert.ok(result);
+  assert.equal(result.messages[0].content[1].type, "document");
+  assert.equal(result.messages[0].content[1].source.media_type, "application/pdf");
+  // Duplicate read of the same PDF should not attach a second copy.
+  assert.equal(typeof result.messages[2].content[0].content, "string");
+});
+
+test("Google Generative AI attaches mentioned PDFs and read functionResponses", (t) => {
+  const root = tempDir(t);
+  const p1 = path.join(root, "one.pdf");
+  const p2 = path.join(root, "two.pdf");
+  fs.writeFileSync(p1, makePdf("one"));
+  fs.writeFileSync(p2, makePdf("two"));
+  const payload = {
+    contents: [
+      { role: "user", parts: [{ text: "Check @one.pdf" }] },
+      { role: "model", parts: [{ functionCall: { id: "g1", name: "read", args: { path: p2 } } }] },
+      {
+        role: "user",
+        parts: [
+          {
+            functionResponse: {
+              id: "g1",
+              name: "read",
+              response: {
+                output: `[native-pdf: ${p2}]\nPDF "two.pdf" (1 KB) is attached natively to your model input.`,
+              },
+            },
+          },
+        ],
+      },
+    ],
+  };
+  const result = attachPdfsToPayload(payload, "google-generative-ai", root);
+  assert.ok(result);
+  assert.equal(result.contents[0].parts[1].inlineData.mimeType, "application/pdf");
+  assert.equal(result.contents[2].parts[1].inlineData.mimeType, "application/pdf");
+});
+
+test("syncNativePdfSection toggles native_pdf section based on model capability", () => {
+  const options = { sections: {} };
+  assert.equal(syncNativePdfSection(options, { api: "openai-responses", input: ["image"] }), true);
+  assert.equal(typeof options.sections.native_pdf, "string");
+  assert.equal(syncNativePdfSection(options, { api: "openai-responses", input: ["image"] }), false);
+  assert.equal(syncNativePdfSection(options, { api: "openai-responses", input: ["text"] }), true);
+  assert.equal(options.sections.native_pdf, undefined);
 });

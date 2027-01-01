@@ -18,7 +18,7 @@ pi_web_has_pdf_proxy() {
 }
 
 cdp_profile_matches() {
-  local port="$1" expected="$2" lines cmdline required_port actual_dir actual_norm expected_norm
+  local port="$1" expected="$2" lines cmdline actual_dir actual_norm expected_norm
   [ -n "$port" ] && [ -n "$expected" ] || return 1
   expected_norm="$(cd "$expected" 2>/dev/null && pwd -P || printf '%s' "$expected")"
   expected_norm="${expected_norm%/}"

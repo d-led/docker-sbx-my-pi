@@ -401,6 +401,15 @@ export function decodeChunked(buf) {
   }
 }
 
+function rewriteCdpJsonBody(body, hostCdpPort, localPort) {
+  const text = body
+    .toString("utf8")
+    .replaceAll(`ws://127.0.0.1:${hostCdpPort}/`, `ws://127.0.0.1:${localPort}/`)
+    .replaceAll(`ws://localhost:${hostCdpPort}/`, `ws://127.0.0.1:${localPort}/`)
+    .replaceAll(`127.0.0.1:${hostCdpPort}`, `127.0.0.1:${localPort}`);
+  return Buffer.from(text, "utf8");
+}
+
 /**
  * Local 127.0.0.1:<ephemeral> shim forwarding CDP HTTP + WebSocket to host Chrome.
  */
@@ -428,16 +437,11 @@ function startCdpShim(hostCdpHost, hostCdpPort) {
         );
         const addr = server.address();
         const localPort = typeof addr === "object" && addr ? addr.port : 0;
-        let outBody = upstream.body;
         const ct = (upstream.headers["content-type"] || "").toLowerCase();
-        if (ct.includes("json") || (req.url || "").startsWith("/json")) {
-          const text = upstream.body
-            .toString("utf8")
-            .replaceAll(`ws://127.0.0.1:${hostCdpPort}/`, `ws://127.0.0.1:${localPort}/`)
-            .replaceAll(`ws://localhost:${hostCdpPort}/`, `ws://127.0.0.1:${localPort}/`)
-            .replaceAll(`127.0.0.1:${hostCdpPort}`, `127.0.0.1:${localPort}`);
-          outBody = Buffer.from(text, "utf8");
-        }
+        const outBody =
+          ct.includes("json") || reqUrl.startsWith("/json")
+            ? rewriteCdpJsonBody(upstream.body, hostCdpPort, localPort)
+            : upstream.body;
         const outHeaders = { ...upstream.headers, "content-length": String(outBody.length) };
         delete outHeaders["transfer-encoding"];
         delete outHeaders["connection"];
@@ -637,6 +641,90 @@ export class ClickPacer {
   }
 }
 
+function createInternalCallBridge(child) {
+  const internalCalls = new Map();
+  const ignoredInternalIds = new Set();
+  const internalPrefix = `__hb_internal_${crypto.randomBytes(8).toString("hex")}_`;
+  let internalSeq = 0;
+
+  const rememberIgnored = (id) => {
+    if (ignoredInternalIds.size >= 128) {
+      ignoredInternalIds.delete(ignoredInternalIds.values().next().value);
+    }
+    ignoredInternalIds.add(id);
+  };
+
+  return {
+    send(name, args, hardTimeoutMs) {
+      return new Promise((resolve) => {
+        const id = `${internalPrefix}${++internalSeq}`;
+        const timer = setTimeout(() => {
+          if (internalCalls.delete(id)) {
+            rememberIgnored(id);
+            resolve(null);
+          }
+        }, hardTimeoutMs);
+        internalCalls.set(id, (msg) => {
+          clearTimeout(timer);
+          resolve(msg);
+        });
+        try {
+          child.stdin.write(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id,
+              method: "tools/call",
+              params: { name, arguments: args },
+            }) + "\n"
+          );
+        } catch {
+          clearTimeout(timer);
+          internalCalls.delete(id);
+          resolve(null);
+        }
+      });
+    },
+    handleResponse(msg) {
+      if (internalCalls.has(msg.id)) {
+        const resolveInternal = internalCalls.get(msg.id);
+        internalCalls.delete(msg.id);
+        resolveInternal(msg);
+        return true;
+      }
+      if (ignoredInternalIds.has(msg.id)) {
+        ignoredInternalIds.delete(msg.id);
+        return true;
+      }
+      return false;
+    },
+    clearAll() {
+      for (const resolveInternal of internalCalls.values()) resolveInternal(null);
+      internalCalls.clear();
+    },
+  };
+}
+
+async function waitForPageJsSettle(bridge, pageId, cfg) {
+  const totalMs = Math.round(cfg.jsWaitTimeout * 1000);
+  const quietMs = Math.round(cfg.jsWaitQuiet * 1000);
+  if (totalMs <= 0 || pageId == null) return;
+  const deadline = Date.now() + totalMs;
+
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const remaining = deadline - Date.now();
+    if (remaining < 100) return;
+    const fnSource = buildJsSettleFunction(remaining, Math.min(quietMs, remaining));
+    const resp = await bridge.send("evaluate_script", { pageId, function: fnSource }, remaining + 1500);
+    if (!resp) return;
+    if (isNavigationContextError(resp)) {
+      const pause = Math.min(300, Math.max(0, deadline - Date.now()));
+      if (pause > 0) await sleep(pause);
+      continue;
+    }
+    return;
+  }
+}
+
 async function main() {
   const cfg = parseArgs(process.argv.slice(2));
   const { server: shimServer, localPort } = await startCdpShim(cfg.hostCdpHost, cfg.hostCdpPort);
@@ -670,73 +758,7 @@ async function main() {
 
   // Track pending user tools/call requests and internal JS-settle probes by JSON-RPC id.
   const pendingCalls = new Map();
-  const internalCalls = new Map();
-  const ignoredInternalIds = new Set();
-  const internalPrefix = `__hb_internal_${crypto.randomBytes(8).toString("hex")}_`;
-  let internalSeq = 0;
-
-  function rememberIgnoredInternalId(id) {
-    if (ignoredInternalIds.size >= 128) {
-      const oldest = ignoredInternalIds.values().next().value;
-      ignoredInternalIds.delete(oldest);
-    }
-    ignoredInternalIds.add(id);
-  }
-
-  function sendInternalToolCall(name, args, hardTimeoutMs) {
-    return new Promise((resolve) => {
-      const id = `${internalPrefix}${++internalSeq}`;
-      const timer = setTimeout(() => {
-        if (internalCalls.delete(id)) {
-          rememberIgnoredInternalId(id);
-          resolve(null);
-        }
-      }, hardTimeoutMs);
-      internalCalls.set(id, (msg) => {
-        clearTimeout(timer);
-        resolve(msg);
-      });
-      try {
-        child.stdin.write(
-          JSON.stringify({
-            jsonrpc: "2.0",
-            id,
-            method: "tools/call",
-            params: { name, arguments: args },
-          }) + "\n"
-        );
-      } catch {
-        clearTimeout(timer);
-        internalCalls.delete(id);
-        resolve(null);
-      }
-    });
-  }
-
-  async function waitForPageJsSettle(pageId) {
-    const totalMs = Math.round(cfg.jsWaitTimeout * 1000);
-    const quietMs = Math.round(cfg.jsWaitQuiet * 1000);
-    if (totalMs <= 0 || pageId == null) return;
-    const deadline = Date.now() + totalMs;
-
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const remaining = deadline - Date.now();
-      if (remaining < 100) return;
-      const fnSource = buildJsSettleFunction(remaining, Math.min(quietMs, remaining));
-      const resp = await sendInternalToolCall(
-        "evaluate_script",
-        { pageId, function: fnSource },
-        remaining + 1500
-      );
-      if (!resp) return;
-      if (isNavigationContextError(resp)) {
-        const pause = Math.min(300, Math.max(0, deadline - Date.now()));
-        if (pause > 0) await sleep(pause);
-        continue;
-      }
-      return;
-    }
-  }
+  const internalBridge = createInternalCallBridge(child);
 
   const childRl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
   childRl.on("line", (line) => {
@@ -744,16 +766,7 @@ async function main() {
     try {
       const msg = JSON.parse(line);
       if (msg && msg.id !== undefined) {
-        if (internalCalls.has(msg.id)) {
-          const resolveInternal = internalCalls.get(msg.id);
-          internalCalls.delete(msg.id);
-          resolveInternal(msg);
-          return;
-        }
-        if (ignoredInternalIds.has(msg.id)) {
-          ignoredInternalIds.delete(msg.id);
-          return;
-        }
+        if (internalBridge.handleResponse(msg)) return;
         if (pendingCalls.has(msg.id)) {
           const meta = pendingCalls.get(msg.id);
           pendingCalls.delete(msg.id);
@@ -802,7 +815,7 @@ async function main() {
           if (completed) {
             if (shouldWaitForJsSettle(name, args, completed.msg?.result, cfg)) {
               const targetPageId = pacer.extractPageId(args);
-              await waitForPageJsSettle(targetPageId);
+              await waitForPageJsSettle(internalBridge, targetPageId, cfg);
             }
             responseSent = true;
             process.stdout.write(completed.line + "\n");
@@ -831,8 +844,7 @@ async function main() {
   const shutdown = (code = 0) => {
     for (const meta of pendingCalls.values()) meta.resolveDone(null);
     pendingCalls.clear();
-    for (const resolveInternal of internalCalls.values()) resolveInternal(null);
-    internalCalls.clear();
+    internalBridge.clearAll();
     try {
       child.kill();
     } catch { /* best effort */ }
