@@ -203,6 +203,16 @@ C4Component
 scripts/launch-locally.sh
 ```
 
+To switch a running sandbox to the latest published image, recreate it:
+
+```bash
+scripts/launch-locally.sh --recreate
+# or without the flag:
+RECREATE=1 scripts/launch-locally.sh
+```
+
+`--recreate` stops and removes the existing sandbox (`sbx rm --force`), then `sbx create` pulls the current image and recreates it. Manual equivalents: `sbx stop my-pi` (stop only), `sbx rm --force my-pi` (remove), then rerun the launcher. Remove deletes sandbox-local `~/.pi` state; host workspace files are untouched.
+
 Everything is defaulted and overridable via environment variables:
 
 | Variable | Default | Purpose |
@@ -210,6 +220,7 @@ Everything is defaulted and overridable via environment variables:
 | `WORKSPACE` | `$PWD` | Project directory mounted into the sandbox |
 | `SANDBOX` | `my-pi` | Sandbox name |
 | `KIT` | `ghcr.io/zubtsov/my-pi:latest` | Kit image reference |
+| `RECREATE` | `0` | `1` (or `--recreate`) stops/removes the sandbox first, then recreates it from the current image |
 | `BROWSER_PORT` | `9222` | Host Chrome CDP port |
 | `BROWSER_PROFILE` | `$WORKSPACE/.host-browser` | Chrome profile directory |
 | `CHROME_BIN` | auto-detect | Chrome executable |

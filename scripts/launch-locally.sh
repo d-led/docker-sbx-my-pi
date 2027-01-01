@@ -5,6 +5,7 @@
 #   WORKSPACE         Project directory to mount       (default: current directory)
 #   SANDBOX           Sandbox name                     (default: my-pi)
 #   KIT               Sandbox kit reference/image      (default: ghcr.io/zubtsov/my-pi:latest)
+#   RECREATE          1 = stop/remove the existing sandbox and recreate it from the current image (default: 0)
 #   BROWSER_PORT      Host Chrome CDP port             (default: 9222)
 #   BROWSER_PROFILE   Chrome profile directory         (default: $WORKSPACE/.host-browser)
 #   CHROME_BIN        Chrome executable                (default: auto-detect)
@@ -38,6 +39,10 @@ WORKSPACE="$(cd "$WORKSPACE" && pwd)"
 SANDBOX="${SANDBOX:-my-pi}"
 KIT="${KIT:-ghcr.io/zubtsov/my-pi:latest}"
 KIT_ALLOWED_SOURCES="${KIT_ALLOWED_SOURCES:-[\"docker.io/\",\"dhi.io/\",\"ghcr.io/zubtsov/\"]}"
+RECREATE="${RECREATE:-0}"
+if [ "${1:-}" = "--recreate" ]; then
+  RECREATE=1
+fi
 
 BROWSER_PORT="${BROWSER_PORT:-9222}"
 BROWSER_PROFILE="${BROWSER_PROFILE:-$WORKSPACE/.host-browser}"
@@ -268,6 +273,10 @@ kit_declares_arg() {
 }
 
 ensure_sandbox() {
+  if [ "$RECREATE" = "1" ] && sandbox_exists; then
+    log "Stopping and removing existing sandbox '$SANDBOX' for a fresh image (RECREATE=1)"
+    sbx rm --force "$SANDBOX" >/dev/null
+  fi
   if sandbox_exists; then
     log "Using existing sandbox '$SANDBOX'"
     if ! sandbox_running; then

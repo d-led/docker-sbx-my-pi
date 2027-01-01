@@ -2776,7 +2776,18 @@ capabilities:
             - |
               const fs = require("fs");
               const path = require("path");
-              const [hostPort, delayMin, delayMax, jsTimeout, jsQuiet] = process.argv.slice(1).map((v) => String(v ?? "").trim());
+              const cli = Object.fromEntries(
+                process.argv.slice(1).map((entry) => {
+                  const s = String(entry ?? "").trim();
+                  const sep = s.indexOf("=");
+                  return sep > 0 ? [s.slice(0, sep), s.slice(sep + 1)] : [s, ""];
+                })
+              );
+              const hostPort = cli.host_browser_port ?? "";
+              const delayMin = cli.click_delay_min ?? "";
+              const delayMax = cli.click_delay_max ?? "";
+              const jsTimeout = cli.js_wait_timeout ?? "";
+              const jsQuiet = cli.js_wait_quiet ?? "";
               const portNum = Number(hostPort);
               if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
                 throw new Error("Invalid host_browser_port: " + hostPort);
@@ -2812,8 +2823,8 @@ capabilities:
                 exposure: "direct"
               };
               fs.writeFileSync(p, JSON.stringify(data, null, 2) + "\n", "utf8");
-            - "${{ kit.args.host_browser_port }}"
-            - "${{ kit.args.click_delay_min }}"
-            - "${{ kit.args.click_delay_max }}"
-            - "${{ kit.args.js_wait_timeout }}"
-            - "${{ kit.args.js_wait_quiet }}"
+            - "host_browser_port=${{ kit.args.host_browser_port }}"
+            - "click_delay_min=${{ kit.args.click_delay_min }}"
+            - "click_delay_max=${{ kit.args.click_delay_max }}"
+            - "js_wait_timeout=${{ kit.args.js_wait_timeout }}"
+            - "js_wait_quiet=${{ kit.args.js_wait_quiet }}"
